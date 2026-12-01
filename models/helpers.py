@@ -1,3 +1,4 @@
+import logging
 import torch
 import torch.nn as nn
 
@@ -58,9 +59,54 @@ def load_legacy_model(model, state_dict):
 
 
 def load_model_state(model, state_dict):
-    """Load a current-format model state dict, accepting an optional DDP prefix."""
-    model.load_state_dict(_strip_ddp_prefix(state_dict), strict=True)
+    """Load a current-format model state dict, accepting an optional DDP prefix.
+
+    noise_scale weights may be absent. They stay at their initial value.
+    """
+    state_dict = _strip_ddp_prefix(state_dict)
+    incompat = model.load_state_dict(state_dict, strict=False)
+    missing = [k for k in incompat.missing_keys if "noise_scale" not in k]
+    if missing or incompat.unexpected_keys:
+        raise RuntimeError(
+            f"checkpoint mismatch missing={missing} unexpected={list(incompat.unexpected_keys)}"
+        )
+    no_noise = [k for k in incompat.missing_keys if "noise_scale" in k]
+    if no_noise:
+        # expected when branching from a deterministic checkpoint; at inference, members would be identical
+        logging.warning(f"checkpoint has no noise_scale weights ({len(no_noise)} tensors); they keep their init (zero)")
     return model
+
+
+def load_optimizer_state(optimizer, opt_state, model, model_state):
+    """Load optimizer state, remapping by parameter name when the checkpoint has
+    fewer parameters than the model (e.g. branching a deterministic checkpoint into
+    a noise-conditioned model). Parameters new to the model start with fresh moments.
+    """
+    assert (
+        len(optimizer.param_groups) == 1 and len(opt_state["param_groups"]) == 1
+    ), "optimizer state remap assumes a single param group"
+    n_saved = len(opt_state["param_groups"][0]["params"])
+    if n_saved == len(optimizer.param_groups[0]["params"]):
+        optimizer.load_state_dict(opt_state)
+        return
+
+    # optimizer state is indexed by position in model.parameters(), which follows
+    # state_dict order, so the checkpoint's parameter names give the old positions
+    names = [n for n, _ in model.named_parameters()]
+    known = set(names)
+    saved_names = [k for k in _strip_ddp_prefix(model_state) if k in known]
+    assert len(saved_names) == n_saved, "checkpoint parameters do not match its optimizer state"
+    new_pos = {n: i for i, n in enumerate(names)}
+    state = optimizer.state_dict()
+    state["state"] = {
+        new_pos[name]: opt_state["state"][i]
+        for i, name in enumerate(saved_names)
+        if i in opt_state["state"]
+    }
+    state["param_groups"][0].update(
+        {k: v for k, v in opt_state["param_groups"][0].items() if k != "params"}
+    )
+    optimizer.load_state_dict(state)
 
 
 class TimeStepper(nn.Module):

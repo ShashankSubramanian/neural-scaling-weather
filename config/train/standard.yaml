@@ -11,3 +11,4 @@ finetune_from: null # use to specify path to a checkpoint you want to finetune f
 branch_from: null # use to specify path to a checkpoint you want to branch from
 temporal_context_window: 1
 num_rollout_steps: 1
+ensemble_size: 1

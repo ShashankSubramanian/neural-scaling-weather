@@ -8,7 +8,6 @@ from torch import GradScaler
 import torch.distributed as dist
 from torch.nn.utils import clip_grad_norm_
 import logging
-from collections import OrderedDict
 import matplotlib.pyplot as plt
 from omegaconf import OmegaConf
 import wandb
@@ -28,19 +27,22 @@ from utils.misc_utils import (
     get_spatial_coords,
 )
 from utils.flops_utils import FlopsCalculator
-from utils.losses import get_loss, get_metric
+from utils.losses import SpreadSkillRatio, get_loss, get_metric
 from utils import comm
-from distributed.mappings import init_ddp_model_and_reduction_hooks
+from distributed.mappings import (
+    init_ddp_model_and_reduction_hooks,
+    allgather_forward_split_backward,
+)
 from distributed.helpers import init_params_for_shared_weights
-from models.helpers import get_model
+from models.helpers import get_model, load_model_state, load_optimizer_state
 from utils.profiler_utils import init_profiler, profile_range, profile
 
 
 def set_seed(cfg, world_size):
-    if cfg.train.seed is None:
-        seed = np.random.randint(10000)
-    else:
-        seed = cfg.train.seed
+    base = np.random.randint(10000) if cfg.train.seed is None else cfg.train.seed
+    # offset per rank: tp-sharded weights are initialized locally and must differ across
+    # tp ranks; shared and replicated weights are broadcast after init anyway
+    seed = base + comm.get_world_rank()
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -165,6 +167,8 @@ class Trainer:
                 restore_scheduler=False,
                 restore_dataset=True,
             )
+            # new run: its best checkpoint starts fresh (val_loss may also change, e.g. MSE -> CRPS)
+            self.best_loss = np.inf
             assert (
                 self.iters == self.cfg.optimizer.cooldown_from_iter
             ), "must branch from an iteration where cooldown starts"
@@ -270,11 +274,26 @@ class Trainer:
         )
 
         # init loss function
+        self.ensemble_size = int(getattr(self.cfg.train, "ensemble_size", 1))
+        up = comm.get_size("up")
+        if self.ensemble_size % up != 0:
+            raise ValueError(
+                f"up ({up}) must divide ensemble_size ({self.ensemble_size})"
+            )
+        self.e_local = self.ensemble_size // up
+        loss_name = self.cfg.loss.loss_func
+        if loss_name != "crps" and (self.ensemble_size != 1 or up != 1):
+            raise ValueError(f"loss {loss_name} requires ensemble_size 1 and up 1")
+        if loss_name == "crps" and self.ensemble_size < 2:
+            raise ValueError("CRPS requires ensemble_size >= 2")
         self.loss_func = get_loss(self.cfg, self.metadata).to(self.device)
         # init metrics for tracking
         self.weighted_rmse = get_metric(
             metric="weighted_rmse", metadata=self.metadata
         ).to(self.device)
+        if self.ensemble_size > 1:
+            self.crps_metric = get_metric("crps", self.metadata).to(self.device)
+            self.spread_skill = get_metric("spread_skill", self.metadata).to(self.device)
 
         self.iters_per_epoch = (
             self.train_dataset.n_samples_total // self.cfg.data.batch_size
@@ -474,6 +493,7 @@ class Trainer:
         # mult by 3 for fwd and bwd pass
         self.flops_consumed = self.flops_calculator.flops() * 3
         self.flops_consumed *= self.cfg.train.num_rollout_steps
+        self.flops_consumed *= self.ensemble_size
         self.flops_consumed *= self.n_mbs * comm.get_size("dp")
         self.logs["flops_consumed"] = self.flops_consumed
         self.logs["learning_rate"] = self.optimizer.param_groups[0]["lr"]
@@ -608,7 +628,7 @@ class Trainer:
                             dtype=self.amp_dtype,
                             enabled=self.cfg.train.enable_amp,
                         ):
-                            gen = self.model(inputs)
+                            gen = self._forward(inputs)
                             loss = self.loss_func(gen, targets)
                             self.train_loss += loss.detach()  # for logging
                             # scale loss when gradient is accumulated
@@ -678,10 +698,9 @@ class Trainer:
         self.model.eval()
         val_time = time.time()
 
-        nc = self.metadata["n_channels"]
         mult = torch.as_tensor(self.train_dataset.stds[0, :, 0, 0]).to(self.device)
         valid_loss = torch.zeros((1), dtype=torch.float32, device=self.device)
-        valid_weighted_rmse = torch.zeros((nc), dtype=torch.float32, device=self.device)
+        scores = {}  # name -> (nc,) running sum over val batches
         nsteps = 0
         fields_to_plot = []
         with torch.inference_mode():
@@ -697,42 +716,67 @@ class Trainer:
                             dtype=self.amp_dtype,
                             enabled=self.cfg.train.enable_amp,
                         ):
-                            gen = self.model(inputs)
+                            gen = self._forward(inputs)
 
                     valid_loss += self.loss_func(gen, targets)
-                    valid_weighted_rmse += self.weighted_rmse(gen, targets)
+                    for name, value in self._val_scores(gen, targets).items():
+                        scores[name] = scores.get(name, 0) + value
 
         valid_loss /= nsteps
-        valid_weighted_rmse /= nsteps
-        valid_weighted_rmse *= mult
+        scores = {name: total / nsteps for name, total in scores.items()}
 
         with profile_range("val metrics reduce"):
             if dist.is_initialized():
-                dist.all_reduce(
-                    valid_loss,
-                    op=torch.distributed.ReduceOp.AVG,
-                    group=comm.get_group("dp"),
-                )
-                # rmse has sqrt so the metric computation will
-                # take care of the reduce over sp1-sp2
-                dist.all_reduce(
-                    valid_weighted_rmse,
-                    op=torch.distributed.ReduceOp.AVG,
-                    group=comm.get_group("dp"),
-                )
+                # metrics already reduce over sp1-sp2 internally
+                dp = comm.get_group("dp")
+                for t in (valid_loss, *scores.values()):
+                    dist.all_reduce(t, op=torch.distributed.ReduceOp.AVG, group=dp)
+
+        # rmse and crps are in normalized units; mult converts to physical units
+        logged = {"rmse": scores["rmse"] * mult}
+        if self.ensemble_size > 1:
+            logged["rmse_member"] = scores["rmse_member"] * mult
+            logged["crps"] = scores["crps"] * mult
+            logged["spread_skill"] = SpreadSkillRatio.ratio(
+                scores["var"], scores["mse"], self.ensemble_size
+            )
 
         self.logs["val_loss"] = valid_loss.detach().cpu().numpy()
         # track specific variables
         for var in self.cfg.data.track_channels:
             idx = self.val_dataset.era5_channels.index(var)
-            self.logs.update(
-                {f"val_rmse_{var}": valid_weighted_rmse[idx].detach().cpu().numpy()}
-            )
+            for name, value in logged.items():
+                self.logs[f"val_{name}_{var}"] = value[idx].detach().cpu().numpy()
 
         self.sync_devices()
         val_time = time.time() - val_time
 
         return val_time, nsteps, fields_to_plot
+
+    def _val_scores(self, gen, targets):
+        """Per-channel scores for one val batch. RMSEs are averaged per batch, as before."""
+        if self.ensemble_size == 1:
+            return {"rmse": self.weighted_rmse(gen, targets)}
+        ens = gen.transpose(0, 1)  # (E, B, T, C, H, W)
+        mean = gen.mean(dim=1)
+        return {
+            "rmse": self.weighted_rmse(mean, targets),
+            "rmse_member": self.weighted_rmse(gen[:, 0], targets),
+            "crps": self.crps_metric(ens, targets),
+            **self.spread_skill(ens, targets),  # var, mse
+        }
+
+    def _forward(self, inputs):
+        if self.ensemble_size == 1:
+            return self.model(inputs)
+        x = inputs.repeat_interleave(self.e_local, dim=0)
+        pred = self.model(x)
+        pred = pred.reshape(inputs.shape[0], self.e_local, *pred.shape[1:])
+        if comm.get_size("up") > 1:
+            pred = allgather_forward_split_backward(
+                pred, dim=1, comm_name="up", shapes=None
+            )
+        return pred
 
     def write_logs(self):
         """Writes the logs to a file"""
@@ -787,7 +831,7 @@ class Trainer:
         }
         # only save from root ranks of each parallel group
         should_save = False
-        if comm.get_rank("dp") == 0:
+        if comm.get_rank("dp-up") == 0:
             if "tp" in checkpoint_path or comm.get_rank("tp") == 0:
                 if "sp1" in checkpoint_path or comm.get_rank("sp1") == 0:
                     if "sp2" in checkpoint_path or comm.get_rank("sp2") == 0:
@@ -821,16 +865,8 @@ class Trainer:
             map_location=map_location,
             weights_only=False,
         )
-        try:
-            self.model.load_state_dict(checkpoint["model_state"])
-        except RuntimeError:
-            if not all(key.startswith("module.") for key in checkpoint["model_state"]):
-                raise
-            new_state_dict = OrderedDict()
-            for key, val in checkpoint["model_state"].items():
-                name = key.removeprefix("module.")
-                new_state_dict[name] = val
-            self.model.load_state_dict(new_state_dict)
+        model = getattr(self.model, "module", self.model)
+        load_model_state(model, checkpoint["model_state"])
 
         if restore_optimizer:
             # restore the optimizer and lr scheduler state dicts
@@ -839,7 +875,12 @@ class Trainer:
             self.n_mbs = checkpoint["n_mbs"]
             self.n_mbs_in_epoch = checkpoint["n_mbs_in_epoch"]
             self.start_epoch = checkpoint["epoch"]
-            self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            load_optimizer_state(
+                self.optimizer,
+                checkpoint["optimizer_state_dict"],
+                model,
+                checkpoint["model_state"],
+            )
             self.gscaler.load_state_dict(checkpoint["grad_scaler_state_dict"])
             self.best_loss = checkpoint["best_loss"]
             self.best_iter = checkpoint["best_iter"]

@@ -87,24 +87,25 @@ def init(cfg):
     init_process_group(backend, timeout_minutes)
 
     # set model parallel sizes
-    tp = cfg.parallelism.tp
-    sp1 = cfg.parallelism.sp1
-    sp2 = cfg.parallelism.sp2
-    pp = cfg.parallelism.pp
+    tp = getattr(cfg.parallelism, "tp", 1)
+    sp1 = getattr(cfg.parallelism, "sp1", 1)
+    sp2 = getattr(cfg.parallelism, "sp2", 1)
+    pp = getattr(cfg.parallelism, "pp", 1)
+    up = getattr(cfg.parallelism, "up", 1)
     assert pp == 1, "ERROR: pipeline parallel not implemented"
-    model_parallel_size = tp * sp1 * sp2 * pp
+    model_parallel_size = tp * sp1 * sp2 * pp * up
     world_size = get_world_size()
     assert (
         world_size % model_parallel_size == 0
-    ), "ERROR: world size {} must be divisible by model parallel size {} (TP={}, SP=({}, {}), PP={})".format(
-        world_size, model_parallel_size, tp, sp1, sp2, pp
+    ), "ERROR: world size {} must be divisible by model parallel size {} (TP={}, SP=({}, {}), PP={}, UP={})".format(
+        world_size, model_parallel_size, tp, sp1, sp2, pp, up
     )
     dp = world_size // model_parallel_size
     assert dp >= 1, "ERROR: data parallel wireup failed since dp = {}".format(dp)
     world_rank = get_world_rank()
     if world_rank == 0:
         logging.info(f"Using backend {backend}")
-        logging.info("Setting DP = {}, TP = {}, SP = ({}, {}), PP = {}".format(dp, tp, sp1, sp2, pp))
+        logging.info("Setting DP = {}, TP = {}, SP = ({}, {}), PP = {}, UP = {}".format(dp, tp, sp1, sp2, pp, up))
 
     # init model + dp groups individually
     init_model_parallel_info(
@@ -113,6 +114,7 @@ def init(cfg):
         sp2=sp2,
         dp=dp,
         pp=pp,
+        up=up,
         order=cfg.parallelism.order,
         timeout_minutes=timeout_minutes,
     )
@@ -139,7 +141,8 @@ def init_model_parallel_info(
     dp=1,
     sp1=1,
     sp2=1,
-    order="sp1-sp2-tp-pp-dp",
+    up=1,
+    order="sp1-sp2-tp-pp-up-dp",
     timeout_minutes=10,
 ):
     world_rank = get_world_rank()
@@ -151,12 +154,25 @@ def init_model_parallel_info(
         pp=pp,
         sp1=sp1,
         sp2=sp2,
+        up=up,
         order=order,
     )
 
     # build the different parallel groups
     global _COMM_GROUPS  # others need access to this
-    groups_to_build = ["dp", "tp", "sp1", "sp2", "sp1-sp2", "pp", "tp-sp1-sp2", "dp-sp1-sp2"]
+    groups_to_build = [
+        "dp",
+        "tp",
+        "sp1",
+        "sp2",
+        "sp1-sp2",
+        "pp",
+        "up",
+        "tp-sp1-sp2",
+        "dp-sp1-sp2",
+        "dp-up",
+        "dp-up-sp1-sp2",
+    ]
     for grp in groups_to_build:
         for ranks in rank_gen.get_ranks(grp):
             group = dist.new_group(

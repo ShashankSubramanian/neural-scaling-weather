@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import math
+import numpy as np
 from torch.utils.checkpoint import checkpoint
 from models.timm_helpers import trunc_normal_
 
@@ -32,6 +33,14 @@ from distributed.mappings import (
     split_forward_allgather_backward,
     allgather_forward_split_backward,
 )
+
+
+def sample_z(n, noise_dim, seed, up_rank, step, device, dp_rank=0):
+    """Noise for one forward. Same on every tp-sp1-sp2 rank, distinct per (dp, up, step)."""
+    key = np.random.SeedSequence([int(seed), int(dp_rank), int(up_rank), int(step)])
+    g = torch.Generator(device="cpu")
+    g.manual_seed(int(key.generate_state(1)[0]))
+    return torch.randn(n, noise_dim, generator=g).to(device)
 
 
 class SwinTransformer(nn.Module):
@@ -78,6 +87,8 @@ class SwinTransformer(nn.Module):
             embed_dim=cfg.model.embed_dim,
             mlp_ratio=cfg.model.mlp_ratio,
             drop_rate=cfg.model.dropout,
+            noise_dim=getattr(cfg.model, "noise_dim", 0),
+            noise_seed=0 if cfg.train.seed is None else int(cfg.train.seed),
             coord_pos_embed=getattr(cfg.model, "coord_pos_embed", True),
             use_transformer_engine=getattr(
                 cfg.parallelism, "use_transformer_engine", True
@@ -103,6 +114,8 @@ class SwinTransformer(nn.Module):
         num_heads=12,
         mlp_ratio=4.0,
         drop_rate=0.0,
+        noise_dim=0,
+        noise_seed=0,
         coord_pos_embed=True,
         domain_metadata=None,
         use_transformer_engine=True,
@@ -119,6 +132,9 @@ class SwinTransformer(nn.Module):
         self.in_chans = in_chans
         self.out_chans = out_chans
         self.drop_rate = drop_rate
+        self.noise_dim = noise_dim
+        self.noise_seed = noise_seed
+        self._noise_calls = 0
         self.coord_pos_embed = coord_pos_embed
         self.domain_metadata = domain_metadata
         self.use_transformer_engine = use_transformer_engine
@@ -208,6 +224,7 @@ class SwinTransformer(nn.Module):
                     drop=drop_rate,
                     sp1_shapes=self.patch_embed.sp1_patch_shapes,
                     sp2_shapes=self.patch_embed.sp2_patch_shapes,
+                    noise_dim=noise_dim,
                 )
                 for i in range(depth)
             ]
@@ -240,6 +257,10 @@ class SwinTransformer(nn.Module):
             )
 
         self.apply(self._init_weights)
+        # noise conditioning starts as a no-op; _init_weights re-inits te.Linear, so zero again
+        for blk in self.blocks:
+            if getattr(blk, "noise_scale", None) is not None:
+                nn.init.zeros_(blk.noise_scale.weight)
 
     def _init_coords(self):
         """coordinates for positional embedding"""
@@ -316,12 +337,26 @@ class SwinTransformer(nn.Module):
         return x
 
     @profile("forward")
-    def forward(self, x):
+    def forward(self, x, z=None):
         b, t, c, h, w = x.shape
 
         if self.use_big_skip_conv:
             # for big skip residual
             skip = nn.Identity()(x)
+
+        if not self.noise_dim and z is not None:
+            raise ValueError("z was passed to a model with noise_dim=0")
+        if self.noise_dim and z is None:
+            z = sample_z(
+                b,
+                self.noise_dim,
+                self.noise_seed,
+                comm.get_rank("up"),
+                self._noise_calls,
+                x.device,
+                dp_rank=comm.get_rank("dp"),
+            )
+            self._noise_calls += 1
 
         # transformer blocks
         x = self.prepare_tokens(x)
@@ -335,9 +370,9 @@ class SwinTransformer(nn.Module):
                 and self.training
                 and torch.is_grad_enabled()
             ):
-                x = checkpoint(blk, x, use_reentrant=False)
+                x = checkpoint(blk, x, z, use_reentrant=False)
             else:
-                x = blk(x)
+                x = blk(x, z)
         x = self.forward_head(x)
 
         if self.use_big_skip_conv:
@@ -363,7 +398,14 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     domain_metadata = create_dummy_metadata(img_size[0], img_size[1], in_channels)
 
-    x = torch.randn(batch_size, temporal_window, in_channels, img_size[0], img_size[1], device=device)
+    x = torch.randn(
+        batch_size,
+        temporal_window,
+        in_channels,
+        img_size[0],
+        img_size[1],
+        device=device,
+    )
 
     model = SwinTransformer(
         temporal_context_window_size=temporal_window,

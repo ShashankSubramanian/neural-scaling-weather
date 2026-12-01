@@ -4,7 +4,7 @@ import torch
 import torch.distributed as dist
 import unittest
 from utils import comm
-from utils.losses import AMSELoss
+from utils.losses import AMSELoss, CRPSLoss, CRPS, EnsembleVariance, SpreadSkillRatio, WeightedMSE, area_mean
 from parameterized import parameterized
 from test_helpers import (
     setup_test_class,
@@ -160,6 +160,120 @@ class TestLosses(unittest.TestCase):
             if self.print_to_screen:
                 print(f"final relative error of pred gradients in model: {err.item()}")
 
+        self.assertTrue(err.item() <= tolerance)
+
+
+    def test_crps_identities(self):
+        b, c, h, w = 2, 3, 8, 8
+        y = torch.randn(b, 1, c, h, w, device=self.device)
+        loss = CRPSLoss().to(self.device)
+        same = y.unsqueeze(1).expand(b, 2, 1, c, h, w).contiguous()
+        self.assertEqual(loss(same, y).item(), 0.0)
+
+        x = torch.randn(b, 1, c, h, w, device=self.device)
+        tied = x.unsqueeze(1).expand(b, 2, 1, c, h, w).contiguous()
+        mae = (x - y).abs().mean()
+        self.assertTrue(torch.allclose(loss(tied, y), mae))
+
+        a = torch.randn(b, 1, c, h, w, device=self.device)
+        bmem = torch.randn(b, 1, c, h, w, device=self.device)
+        pred = torch.stack([a, bmem], dim=1)
+        manual = (0.5 * (a - y).abs() + 0.5 * (bmem - y).abs() - 0.5 * (a - bmem).abs()).mean()
+        self.assertTrue(torch.allclose(loss(pred, y), manual))
+
+    def test_ensemble_scores_match_weatherbench(self):
+        members, chans, height, width = 4, 2, 5, 6
+        pred = torch.randn(members, chans, height, width, device=self.device)
+        target = torch.randn(chans, height, width, device=self.device)
+        weights = torch.ones(height, 1, device=self.device)
+        crps = CRPS(weights).to(self.device)(pred, target)
+        mse = WeightedMSE(weights).to(self.device)(pred.mean(dim=0), target)
+        var = EnsembleVariance(weights).to(self.device)(pred)
+        parts = SpreadSkillRatio(weights).to(self.device)(pred, target)
+
+        skill = (pred - target).abs().mean(dim=0)
+        order = torch.sort(pred, dim=0).values
+        coeff = (
+            2 * torch.arange(1, members + 1, device=self.device) - members - 1
+        ).view(members, 1, 1, 1)
+        lam2 = (coeff * order).sum(dim=0) / (members * (members - 1))
+        self.assertTrue(torch.allclose(crps, area_mean(skill - lam2, weights)))
+        mean = pred.mean(dim=0)
+        self.assertTrue(torch.allclose(mse, area_mean((mean - target) ** 2, weights)))
+        self.assertTrue(
+            torch.allclose(
+                var, area_mean(((pred - mean) ** 2).sum(dim=0) / (members - 1), weights)
+            )
+        )
+        self.assertTrue(torch.allclose(parts["var"], var))
+        self.assertTrue(torch.allclose(parts["mse"], mse))
+
+        # ratio of averages over samples (WeatherBench 2), not an average of per-sample ratios
+        ssr_metric = SpreadSkillRatio(weights).to(self.device)
+        pred2 = 3 * torch.randn(members, chans, height, width, device=self.device)
+        parts2 = ssr_metric(pred2, target)
+        ssr = SpreadSkillRatio.ratio(
+            (parts["var"] + parts2["var"]) / 2,
+            (parts["mse"] + parts2["mse"]) / 2,
+            members,
+        )
+        per_sample = (
+            SpreadSkillRatio.ratio(parts["var"], parts["mse"], members)
+            + SpreadSkillRatio.ratio(parts2["var"], parts2["mse"], members)
+        ) / 2
+        self.assertFalse(torch.allclose(ssr, per_sample))
+
+        tied = target.unsqueeze(0).expand(members, -1, -1, -1).contiguous()
+        crps_tied = CRPS(weights).to(self.device)(tied, target)
+        var_tied = EnsembleVariance(weights).to(self.device)(tied)
+        self.assertTrue(torch.allclose(crps_tied, torch.zeros_like(crps_tied)))
+        self.assertTrue(torch.allclose(var_tied, torch.zeros_like(var_tied)))
+
+    @parameterized.expand(
+        [
+            [2, 2, 4, 16, 32, 1e-4],
+        ]
+    )
+    def test_crps_distributed(self, batch, ensemble, chans, H, W, tolerance):
+        metadata = create_dummy_metadata(H, W, chans)
+        y = torch.randn(batch, 1, chans, H, W, device=self.device)
+        pred = torch.randn(batch, ensemble, 1, chans, H, W, device=self.device)
+        pred.requires_grad = True
+        loss_fn = CRPSLoss(area_weighting=True, weights=metadata["area_weights"]).to(self.device)
+
+        old_groups = {}
+        for name in list(comm._COMM_GROUPS.keys()):
+            old_groups[name] = comm._COMM_GROUPS.pop(name, None)
+        loss = loss_fn(pred, y)
+        loss.backward()
+        pred_grad = pred.grad.clone()
+        for name, group in old_groups.items():
+            if group is not None:
+                comm._COMM_GROUPS[name] = group
+
+        sp1_shapes = compute_split_shapes(H, comm.get_size("sp1"))
+        sp2_shapes = compute_split_shapes(W, comm.get_size("sp2"))
+        with torch.no_grad():
+            pred_local = split_forward_allgather_backward(pred, dim=0, comm_name="dp", shapes=None)
+            pred_local = split_forward_allgather_backward(pred_local, dim=-2, comm_name="sp1", shapes=sp1_shapes)
+            pred_local = split_forward_allgather_backward(pred_local, dim=-1, comm_name="sp2", shapes=sp2_shapes)
+            y_local = split_forward_allgather_backward(y, dim=0, comm_name="dp", shapes=None)
+            y_local = split_forward_allgather_backward(y_local, dim=-2, comm_name="sp1", shapes=sp1_shapes)
+            y_local = split_forward_allgather_backward(y_local, dim=-1, comm_name="sp2", shapes=sp2_shapes)
+        pred_local.requires_grad = True
+        metadata = split_dummy_metadata(metadata, sp1_shapes, sp2_shapes)
+        loss_local = CRPSLoss(area_weighting=True, weights=metadata["area_weights"]).to(self.device)(pred_local, y_local)
+        loss_local.backward()
+
+        dist.all_reduce(loss_local, op=torch.distributed.ReduceOp.AVG, group=comm.get_group("dp"))
+        self.assertTrue((loss - loss_local).abs().item() <= tolerance)
+
+        with torch.no_grad():
+            grad = allgather_forward_split_backward(pred_local.grad, dim=0, shapes=None, comm_name="dp")
+            grad = grad / comm.get_size("dp")
+            grad = allgather_forward_split_backward(grad, dim=-2, shapes=sp1_shapes, comm_name="sp1")
+            grad = allgather_forward_split_backward(grad, dim=-1, shapes=sp2_shapes, comm_name="sp2")
+            err = torch.norm(pred_grad - grad) / torch.norm(pred_grad)
         self.assertTrue(err.item() <= tolerance)
 
 

@@ -270,6 +270,7 @@ class Block(nn.Module):
         act_layer=nn.GELU,
         sp1_shapes=None,
         sp2_shapes=None,
+        noise_dim=0,
     ):
         super().__init__()
 
@@ -291,6 +292,19 @@ class Block(nn.Module):
                 "reduce": ["sp1-sp2"],
             },
         )
+
+        self.noise_scale = None
+        if noise_dim:
+            self.noise_scale = LinearLayer(
+                noise_dim,
+                dim,
+                comm_metadata={
+                    "sharded": [None, None],
+                    "shared": ["tp-sp1-sp2"],
+                    "reduce": ["sp1-sp2"],
+                },
+            )
+            nn.init.zeros_(self.noise_scale.weight)
 
         attention_layer = WindowMultiHeadAttention
         mlp_layer = MLP
@@ -445,6 +459,9 @@ class Block(nn.Module):
         """
         skip = nn.Identity()(x)
         x = self.norm1(x)
+        if condition is not None:
+            gamma = self.noise_scale(condition).view(x.shape[0], 1, 1, 1, -1)
+            x = x * (1 + gamma)
         x = self._shifted_window_attn(x)
         x = x + skip
 

@@ -14,7 +14,7 @@ from models.helpers import get_model, load_legacy_model, load_model_state
 import time
 import wandb
 from utils import comm
-from utils.losses import get_metric
+from utils.losses import SpreadSkillRatio, get_metric
 from utils.misc_utils import (
     compute_power_spectrum,
     vis_fields,
@@ -25,6 +25,26 @@ import matplotlib.pyplot as plt
 import torch_harmonics as th
 import xarray as xr
 
+
+# WeatherBench 2 forecast stores. Ensemble sizes match the published stores.
+BENCHMARKS = {
+    "graphcast": {
+        "path": "gs://weatherbench2/datasets/graphcast/2020/date_range_2019-11-16_2021-02-01_12_hours.zarr",
+        "ensemble_size": 1,
+    },
+    "hres": {
+        "path": "gs://weatherbench2/datasets/hres/2016-2022-0012-1440x721.zarr",
+        "ensemble_size": 1,
+    },
+    "ifs_ens": {
+        "path": "gs://weatherbench2/datasets/ifs_ens/2018-2022-1440x721.zarr",
+        "ensemble_size": 50,
+    },
+    "fgn": {
+        "path": "gs://weatherbench2/datasets/fgn/2022-1440x721.zarr",
+        "ensemble_size": 64,
+    },
+}
 
 # map btw weatherbench2 and ours
 variable_mapping = {
@@ -173,19 +193,46 @@ class Inferencer:
         self.set_log_channels()
         self.ic_count = 0
 
-        # metrics
+        # metrics: scores are stored per IC and averaged over ICs at the end,
+        # so RMSE is a mean of per-IC RMSEs (same as older runs)
         self.weighted_rmse = get_metric(
-            metric="weighted_rmse",
-            metadata=self.metadata,
-            temporal_average=False,
+            "weighted_rmse", self.metadata, temporal_average=False
         ).to(self.device)
+        self.crps_metric = get_metric("crps", self.metadata).to(self.device)
+        self.spread_skill = get_metric("spread_skill", self.metadata).to(self.device)
         self.mean = torch.as_tensor(self.test_dataset.means).to(self.device)
         self.std = torch.as_tensor(self.test_dataset.stds).to(self.device)
-        self.rmse = torch.zeros(
-            (len(self.ics), self.n_channels, len(self.lead_times)),
-            dtype=torch.float32,
-            device=self.device,
-        )
+        if comm.get_size("up") > 1:
+            raise ValueError("Inference does not support up > 1; set parallelism.up=1")
+        self.run_benchmark = self.cfg.inference.run_benchmark
+        inf_ens = getattr(self.cfg.inference, "ensemble_size", None)
+        if inf_ens is not None:
+            self.n_ens = int(inf_ens)
+        elif self.run_benchmark in BENCHMARKS:
+            self.n_ens = BENCHMARKS[self.run_benchmark]["ensemble_size"]
+        else:
+            self.n_ens = int(getattr(self.cfg.train, "ensemble_size", 1))
+        self.ensemble = self.n_ens > 1
+        if self.ensemble and self.run_benchmark in BENCHMARKS:
+            if BENCHMARKS[self.run_benchmark]["ensemble_size"] == 1:
+                raise ValueError(
+                    f"{self.run_benchmark} is deterministic; set inference.ensemble_size to 1 or null"
+                )
+        if self.ensemble and not self.run_benchmark:
+            if not getattr(self.cfg.model, "noise_dim", 0):
+                raise ValueError(
+                    "ensemble_size > 1 needs a noise-conditioned model (model.noise_dim > 0)"
+                )
+        if self.log_to_screen:
+            logging.info(f"Inference ensemble_size={self.n_ens}")
+        # rmse is of the forecast, or of the ensemble mean; mse and var feed the
+        # WeatherBench 2 spread-skill ratio
+        score_names = ["rmse", "rmse_member", "crps", "mse", "var"] if self.ensemble else ["rmse"]
+        score_shape = (len(self.ics), self.n_channels, len(self.lead_times))
+        self.scores = {
+            name: torch.zeros(score_shape, dtype=torch.float32, device=self.device)
+            for name in score_names
+        }
         self.sht = th.RealSHT(
             self.n_lat,
             self.n_lon,
@@ -193,20 +240,23 @@ class Inferencer:
             mmax=self.n_lat,
             grid="equiangular",
         ).to(self.device)
-        # spectra is for pred and target, organized by lead time
-        # because we only log it for some lead times and not all
+        # spectra only at selected lead times. Ensemble stores the mean, the
+        # first member, and the target. Deterministic stores the forecast and the target.
+        self.spectrum_sources = (
+            ["mean", "member0", "target"] if self.ensemble else ["prediction", "target"]
+        )
         self.spectra = {}
         for lead_time in self.spectra_times_in_hours:
             self.spectra[lead_time] = torch.zeros(
-                (len(self.ics), 2, self.n_channels, self.sht.lmax),
+                (
+                    len(self.ics),
+                    len(self.spectrum_sources),
+                    self.n_channels,
+                    self.sht.lmax,
+                ),
                 dtype=torch.float32,
                 device=self.device,
             )
-
-        # benchmark data
-        self.run_benchmark = self.cfg.inference.run_benchmark
-        self.graphcast_path = "gs://weatherbench2/datasets/graphcast/2020/date_range_2019-11-16_2021-02-01_12_hours.zarr"
-        self.hres_path = "gs://weatherbench2/datasets/hres/2016-2022-0012-1440x721.zarr"
 
         # init model
         if not self.run_benchmark:
@@ -224,111 +274,129 @@ class Inferencer:
             self.model.eval()
         else:
             # get preds directly from gc
+            if self.run_benchmark not in BENCHMARKS:
+                raise ValueError(
+                    f"Invalid benchmark: {self.run_benchmark}. "
+                    f"Expected one of {tuple(BENCHMARKS)}"
+                )
             storage_options = {"token": "anon", "requests_timeout": 120}
-            if self.run_benchmark == "graphcast":
-                self.benchmark = xr.open_zarr(
-                    self.graphcast_path, storage_options=storage_options
-                )
-            elif self.run_benchmark == "hres":
-                self.benchmark = xr.open_zarr(
-                    self.hres_path, storage_options=storage_options
-                )
-            else:
-                raise ValueError(f"Invalid benchmark: {self.run_benchmark}")
-            self.benchmark_pred = torch.zeros(
-                (len(self.lead_times), self.n_channels, self.n_lat, self.n_lon),
-                dtype=torch.float32,
+            self.benchmark = xr.open_zarr(
+                BENCHMARKS[self.run_benchmark]["path"], storage_options=storage_options
             )
+            lat = (
+                self.benchmark["latitude"]
+                if "latitude" in self.benchmark.coords
+                else self.benchmark["lat"]
+            )
+            self.benchmark_lat_south_first = float(lat.values[0]) < float(lat.values[-1])
+            if not self.ensemble:
+                self.benchmark_pred = torch.zeros(
+                    (len(self.lead_times), self.n_channels, self.n_lat, self.n_lon),
+                    dtype=torch.float32,
+                )
 
         self.inference()
 
-    def set_benchmark_pred(self, ic, lead_times):
-        """Get the benchmark prediction for the given IC and lead time"""
-        lead_time_coord = self.benchmark["prediction_timedelta"]
-        if np.issubdtype(lead_time_coord.dtype, np.timedelta64):
-            lead_time_selection = [
-                np.timedelta64(lead_time, "h") for lead_time in lead_times
-            ]
-        else:
-            lead_time_selection = lead_times
-        forecast = self.benchmark.sel(
-            time=ic, prediction_timedelta=lead_time_selection
-        )
+    def _on_model_grid(self, array):
+        """Orient a WeatherBench field north-to-south and drop the south pole."""
+        if self.benchmark_lat_south_first:
+            array = np.flip(array, axis=-2)
+        return torch.from_numpy(np.ascontiguousarray(array[..., :-1, :], dtype=np.float32))
 
-        # Preserve unavailable benchmark channels as NaN instead of silently
-        # treating them as zero-valued predictions.
-        self.benchmark_pred.fill_(torch.nan)
+    def _select_benchmark_lead(self, ic, leads):
+        coord = self.benchmark["prediction_timedelta"]
+        if np.issubdtype(coord.dtype, np.timedelta64):
+            sel = (
+                [np.timedelta64(int(t), "h") for t in leads]
+                if isinstance(leads, (list, tuple))
+                else np.timedelta64(int(leads), "h")
+            )
+        else:
+            sel = leads
+        return self.benchmark.sel(time=ic, prediction_timedelta=sel)
+
+    def _fill_benchmark_tensor(self, forecast, leading_dim, out):
+        """Fill (leading, channel, lat, lon) from an xarray benchmark slice."""
+        out.fill_(torch.nan)
+        lat_name = "latitude" if "latitude" in forecast.dims else "lat"
+        lon_name = "longitude" if "longitude" in forecast.dims else "lon"
+        model_to_benchmark = {v: k for k, v in variable_mapping.items()}
+        channels_by_var = {}
         missing_channels = []
 
-        model_to_benchmark = {
-            model_var: benchmark_var
-            for benchmark_var, model_var in variable_mapping.items()
-        }
-        channels_by_variable = {}
-
-        # Group channels so each multi-level Zarr variable is read only once.
-        for channel_idx, channel_name in enumerate(self.metadata["channels"]):
-            if isinstance(channel_name, bytes):
-                channel_name = channel_name.decode("utf-8")
-
-            if len(channel_name) > 1 and channel_name[-1].isdigit():
-                model_var = channel_name.rstrip("0123456789")
-                level = int(channel_name[len(model_var) :])
+        for ch_idx, ch_name in enumerate(self.metadata["channels"]):
+            if isinstance(ch_name, bytes):
+                ch_name = ch_name.decode("utf-8")
+            if len(ch_name) > 1 and ch_name[-1].isdigit():
+                model_var = ch_name.rstrip("0123456789")
+                level = int(ch_name[len(model_var) :])
             else:
-                model_var = channel_name
-                level = None
-
-            benchmark_var = model_to_benchmark.get(model_var)
-            if benchmark_var is None or benchmark_var not in forecast.data_vars:
-                missing_channels.append(channel_name)
+                model_var, level = ch_name, None
+            bench_var = model_to_benchmark.get(model_var)
+            if bench_var is None or bench_var not in forecast.data_vars:
+                missing_channels.append(ch_name)
                 continue
-            channels_by_variable.setdefault(benchmark_var, []).append(
-                (channel_idx, channel_name, level)
-            )
+            channels_by_var.setdefault(bench_var, []).append((ch_idx, ch_name, level))
 
-        for benchmark_var, channels in channels_by_variable.items():
-            levels = [level for _, _, level in channels if level is not None]
+        for bench_var, channels in channels_by_var.items():
+            da = forecast[bench_var]
+            levels = [lvl for _, _, lvl in channels if lvl is not None]
             if levels:
-                available_levels = set(forecast[benchmark_var]["level"].values)
-                valid_channels = [
-                    channel for channel in channels if channel[2] in available_levels
-                ]
-                missing_channels.extend(
-                    channel_name
-                    for _, channel_name, level in channels
-                    if level not in available_levels
-                )
-                if not valid_channels:
+                available = set(da["level"].values)
+                valid = [c for c in channels if c[2] in available]
+                missing_channels.extend(name for _, name, lvl in channels if lvl not in available)
+                if not valid:
                     continue
-                levels = [level for _, _, level in valid_channels]
-                var_data = forecast[benchmark_var].sel(level=levels).values
-                var_tensor = torch.from_numpy(
-                    np.asarray(var_data, dtype=np.float32)
-                ).flip(-2)[..., :-1, :]
-                for level_idx, (channel_idx, _, _) in enumerate(valid_channels):
-                    self.benchmark_pred[:, channel_idx] = var_tensor[:, level_idx]
+                da = da.sel(level=[c[2] for c in valid]).transpose(
+                    leading_dim, "level", lat_name, lon_name
+                )
+                tensor = self._on_model_grid(np.asarray(da.values, dtype=np.float32))
+                for lvl_idx, (ch_idx, _, _) in enumerate(valid):
+                    out[:, ch_idx] = tensor[:, lvl_idx]
             else:
-                var_data = forecast[benchmark_var].values
-                var_tensor = torch.from_numpy(
-                    np.asarray(var_data, dtype=np.float32)
-                ).flip(-2)[:, :-1, :]
-                for channel_idx, channel_name, _ in channels:
-                    if var_tensor.ndim != 3:
-                        missing_channels.append(channel_name)
+                da = da.transpose(leading_dim, lat_name, lon_name)
+                tensor = self._on_model_grid(np.asarray(da.values, dtype=np.float32))
+                for ch_idx, ch_name, _ in channels:
+                    if tensor.ndim != 3:
+                        missing_channels.append(ch_name)
                         continue
-                    self.benchmark_pred[:, channel_idx] = var_tensor
+                    out[:, ch_idx] = tensor
 
-        if missing_channels and self.ic_count == 0 and self.log_to_screen:
-            logging.info(
-                f"Benchmark does not provide channels: {missing_channels}; "
-                "their metrics will be NaN"
-            )
+        if missing_channels and not getattr(self, "_logged_missing_channels", False):
+            self._logged_missing_channels = True
+            if self.log_to_screen:
+                logging.info(
+                    f"Benchmark does not provide channels: {missing_channels}; "
+                    "their metrics will be NaN"
+                )
         if missing_channels:
-            self.log_channels = [
-                channel
-                for channel in self.log_channels
-                if channel not in missing_channels
-            ]
+            missing_set = set(missing_channels)
+            self.log_channels = [ch for ch in self.log_channels if ch not in missing_set]
+
+    def _load_ensemble_lead(self, ic, lead_time):
+        """One lead of an ensemble benchmark, shaped (member, channel, lat, lon)."""
+        forecast = self._select_benchmark_lead(ic, lead_time)
+        member_dim = next(
+            name for name in ("sample", "number", "realization") if name in forecast.dims
+        )
+        n_avail = forecast.sizes[member_dim]
+        if self.n_ens > n_avail:
+            raise ValueError(
+                f"ensemble_size={self.n_ens} exceeds available members ({n_avail}) "
+                f"in {self.run_benchmark}"
+            )
+        forecast = forecast.isel({member_dim: slice(0, self.n_ens)})
+        out = torch.empty(
+            (self.n_ens, self.n_channels, self.n_lat, self.n_lon),
+            dtype=torch.float32,
+        )
+        self._fill_benchmark_tensor(forecast, member_dim, out)
+        return out
+
+    def set_benchmark_pred(self, ic, lead_times):
+        """Load all leads of a deterministic benchmark into self.benchmark_pred."""
+        forecast = self._select_benchmark_lead(ic, lead_times)
+        self._fill_benchmark_tensor(forecast, "prediction_timedelta", self.benchmark_pred)
 
     def all_gather_helper(self, x):
         with torch.no_grad():
@@ -381,8 +449,39 @@ class Inferencer:
                 f"pynvml mem: {all_mem_gb} GB, torch allocated: {max_mem_gb} GB, torch reserved: {max_reserved_gb} GB"
             )
 
+    def _predict(self, window):
+        """One model step for every member. window: (E, T, C, H, W), normalized.
+
+        Members run as a batch, in chunks of inference.member_chunk (null: all at once).
+        """
+        chunk = getattr(self.cfg.inference, "member_chunk", None) or window.shape[0]
+        return torch.cat(
+            [
+                self.model(self.preprocessor(x, device=self.device, mode="inference"))
+                for x in window.split(chunk)
+            ]
+        )
+
+    def _score(self, members, target, step_idx):
+        """Score one lead. members: (E, C, H, W) in physical units (E=1 when
+        deterministic), target: (C, H, W). Ensemble members on the CPU (benchmarks)
+        move to the GPU one channel at a time to bound memory."""
+        step = 1 if self.ensemble and not members.is_cuda else self.n_channels
+        for c in range(0, self.n_channels, step):
+            field = members[:, c : c + step].to(self.device)
+            truth = target[c : c + step]
+            mean = field.mean(dim=0)
+            scores = {"rmse": self.weighted_rmse(mean, truth)}
+            if self.ensemble:
+                scores.update(
+                    rmse_member=self.weighted_rmse(field[0], truth),
+                    crps=self.crps_metric(field, truth),
+                    **self.spread_skill(field, truth),  # var, mse
+                )
+            for name, value in scores.items():
+                self.scores[name][self.ic_count, c : c + step, step_idx] = value
+
     def inference(self):
-        get_samples_at_once = False
         with torch.inference_mode():
             visualize = True
             for ic in self.ics:
@@ -392,31 +491,18 @@ class Inferencer:
 
                 dt_hours = self.dt_hours
                 past = self.context_window - 1
-                if not get_samples_at_once:
-                    ts_input_window = (
-                        ic
-                        - np.timedelta64(past * dt_hours, "h")
-                        + np.timedelta64(dt_hours, "h") * np.arange(self.context_window)
-                    )
-                    input_window = (
-                        self.test_dataset.get_samples(ts_input_window)
-                        .unsqueeze(0)
-                        .to(self.device)
-                    )
-                else:
-                    total_steps = past + self.n_inference_steps + 1
-                    ts = (
-                       ic
-                       - np.timedelta64(past * dt_hours, "h")
-                       + np.timedelta64(dt_hours, "h") * np.arange(total_steps) 
-                    )
-                    logging.info(f"Getting all samples for {len(ts)} timestamps")
-                    all_samples = self.test_dataset.get_samples(ts)
-                    input_window = (
-                        all_samples[: self.context_window].unsqueeze(0).to(self.device)
-                    )
+                ts_input_window = (
+                    ic
+                    - np.timedelta64(past * dt_hours, "h")
+                    + np.timedelta64(dt_hours, "h") * np.arange(self.context_window)
+                )
+                input_window = (
+                    self.test_dataset.get_samples(ts_input_window)
+                    .unsqueeze(0)
+                    .to(self.device)
+                )
 
-                if self.run_benchmark:
+                if self.run_benchmark and not self.ensemble:
                     logging.info(f"Getting benchmark prediction for IC {ic}")
                     self.set_benchmark_pred(ic, self.lead_times)
                     logging.info(
@@ -426,74 +512,56 @@ class Inferencer:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
+                # all members start from the same input window: (E, T, C, H, W)
+                window = None if self.run_benchmark else input_window.repeat(self.n_ens, 1, 1, 1, 1)
                 for i, lead_time in enumerate(self.lead_times):
-                    if not get_samples_at_once:
-                        target_ts = [ic + np.timedelta64(lead_time, "h")]
-                        targets = self.test_dataset.get_samples(target_ts).unsqueeze(0).to(self.device)
+                    target_ts = [ic + np.timedelta64(lead_time, "h")]
+                    target = self.test_dataset.get_samples(target_ts).to(self.device)
+                    target = (target * self.std + self.mean)[0]  # (C, H, W), physical units
+
+                    # members: (E, C, H, W) in physical units, E=1 when deterministic
+                    if self.run_benchmark and self.ensemble:
+                        members = self._load_ensemble_lead(ic, lead_time)
+                    elif self.run_benchmark:
+                        members = self.benchmark_pred[i : i + 1]
                     else:
-                        idx = self.context_window + i
-                        targets = (
-                            all_samples[idx : idx + 1].unsqueeze(0).to(self.device)
-                        )  # target is next step always
-                    
-                    # unnormalize targets
-                    targets = targets * self.std
-                    targets = targets + self.mean
+                        gen = self._predict(window)  # (E, 1, C, H, W), normalized
+                        members = gen[:, 0] * self.std + self.mean
+                    self._score(members, target, i)
 
-                    if self.run_benchmark:
-                        gen = self.benchmark_pred[i].unsqueeze(0).unsqueeze(0).to(self.device)
-                        pred = gen  # benchmark data is already in physical units
-                    else:
-                        # prepare inputs (append invars etc)
-                        inputs = self.preprocessor(
-                            input_window, device=self.device, mode="inference"
-                        )
-                        # predict
-                        gen = self.model(inputs)
-
-                        # unnormalize gen
-                        pred = gen * self.std
-                        pred = pred + self.mean
-
-                    # compute metrics
-                    step_rmse = self.weighted_rmse(pred, targets)[0]
-                    self.rmse[self.ic_count, :, i] = step_rmse
-                    # self.rmse[:, i] += step_rmse
                     if self.log_to_screen:
                         if i == 0:
                             self.log_memory_usage()
                         if i % 10 == 0:
-                            logging.info(
-                                f"RMSE for u10m at step {lead_time}h = {step_rmse[0].detach().cpu().numpy()}"
-                            )
+                            label = "crps" if self.ensemble else "rmse"
+                            value = self.scores[label][self.ic_count, 0, i].item()
+                            logging.info(f"{label.upper()} for u10m at step {lead_time}h = {value}")
 
-                    # compute spectra
                     if lead_time in self.spectra_times_in_hours:
                         if self.log_to_screen:
                             logging.info(
                                 f"Computing spectra for lead time {lead_time}h"
                             )
-                        # gather across sp ranks if needed
-                        pred = self.all_gather_helper(pred)
-                        targets = self.all_gather_helper(targets)
-                        self.spectra[lead_time][self.ic_count, 0] = compute_power_spectrum(
-                            pred, self.sht
-                        )[0]
-                        self.spectra[lead_time][self.ic_count, 1] = compute_power_spectrum(
-                            targets, self.sht
-                        )[0]
+                        # (1, C, H, W) each, in the order of self.spectrum_sources
+                        fields = [members[:1], target.unsqueeze(0)]
+                        if self.ensemble:
+                            fields.insert(0, members.mean(dim=0, keepdim=True))
+                        fields = [self.all_gather_helper(f.to(self.device)) for f in fields]
+                        for s, field in enumerate(fields):
+                            self.spectra[lead_time][self.ic_count, s] = compute_power_spectrum(
+                                field, self.sht
+                            )[0]
 
                         if visualize and comm.get_world_rank() == 0:
-                            fields = [pred[0,0,0].cpu().numpy(), targets[0,0,0].cpu().numpy()]
-                            # np.save(f"./pred_{ic}_{lead_time}h.npy", pred[0,0].cpu().numpy())
-                            # np.save(f"./targets_{ic}_{lead_time}h.npy", targets[0,0].cpu().numpy())
-                            fig = vis_fields(fields)
+                            fig = vis_fields(
+                                [fields[0][0, 0].cpu().numpy(), fields[-1][0, 0].cpu().numpy()]
+                            )
                             plt.savefig(os.path.join(self.exp_dir, f"vis_{ic}_{lead_time}h.png"))
                             plt.close(fig)
 
-                    # update input window
-                    input_window = torch.roll(input_window, shifts=-1, dims=1)
-                    input_window[:, -1].copy_(gen[:, 0])
+                    if window is not None:
+                        window = torch.roll(window, shifts=-1, dims=1)
+                        window[:, -1].copy_(gen[:, 0])
 
                 inference_time = time.time() - inference_time
                 if self.log_to_screen:
@@ -511,121 +579,123 @@ class Inferencer:
         pynvml.nvmlShutdown()
 
     def compute_final_metrics(self):
-        """Compute final averaged RMSE metrics per channel and step"""
+        """Average scores over initial conditions and data-parallel ranks."""
         assert self.ic_count > 0, "No initial conditions processed"
 
         # some ics may be unstable - track them and remove them from the metrics
         unstable_count = 0
         for ic in range(self.ic_count):
-            if (self.rmse[ic, 0] > 10).any():  
+            if (self.scores["rmse"][ic, 0] > 10).any():
                 unstable_count += 1
-                self.rmse[ic] = 0  
+                for score in self.scores.values():
+                    score[ic] = 0
                 for lead_time in self.spectra:
-                    self.spectra[lead_time][ic] = 0  
-        
+                    self.spectra[lead_time][ic] = 0
+
         self.ic_count -= unstable_count
 
-        self.rmse = self.rmse.sum(dim=0)  # shape: [n_channels, n_steps]
+        dp = comm.get_group("dp")
+        for name in self.scores:
+            self.scores[name] = self.scores[name].sum(dim=0)
+            dist.all_reduce(self.scores[name], op=dist.ReduceOp.SUM, group=dp)
         for lead_time in self.spectra:
-            self.spectra[lead_time] = self.spectra[lead_time].sum(dim=0)  # shape: [2, n_channels, lmax]
-
-        # reduce from all procs
-        dist.all_reduce(self.rmse, op=dist.ReduceOp.SUM, group=comm.get_group("dp"))
+            self.spectra[lead_time] = self.spectra[lead_time].sum(dim=0)
         for lead_time in self.spectra:
-            dist.all_reduce(self.spectra[lead_time], op=dist.ReduceOp.SUM, group=comm.get_group("dp"))
+            dist.all_reduce(self.spectra[lead_time], op=dist.ReduceOp.SUM, group=dp)
         ic_count_tensor = torch.tensor(
             self.ic_count, dtype=torch.int32, device=self.device
         )
-        dist.all_reduce(
-            ic_count_tensor, op=dist.ReduceOp.SUM, group=comm.get_group("dp")
-        )
+        dist.all_reduce(ic_count_tensor, op=dist.ReduceOp.SUM, group=dp)
         total_ic_count = ic_count_tensor.item()
-        
-        # Reduce unstable count across all processes and print
+
         unstable_tensor = torch.tensor(unstable_count, dtype=torch.int32, device=self.device)
-        dist.all_reduce(unstable_tensor, op=dist.ReduceOp.SUM, group=comm.get_group("dp"))
+        dist.all_reduce(unstable_tensor, op=dist.ReduceOp.SUM, group=dp)
         total_unstable = unstable_tensor.item()
-        
+
         if self.log_to_screen:
             print(f"Number of unstable ICs (RMSE > 10): {total_unstable} out of {self.total_ic_count}")
 
         assert total_ic_count == self.total_ic_count - total_unstable, f"Total IC count mismatch: {total_ic_count} != {self.total_ic_count} - {total_unstable}"
 
-        # average over all initial conditions across all processes
-        self.rmse /= total_ic_count  # shape: [n_channels, n_steps]
+        # mean over ICs: rmse, rmse_member, crps (each (n_channels, n_steps))
+        self.results = {name: total / total_ic_count for name, total in self.scores.items()}
+        if self.ensemble:
+            var, mse = self.results.pop("var"), self.results.pop("mse")
+            self.results["spread"] = torch.sqrt(var)
+            self.results["spread_skill"] = SpreadSkillRatio.ratio(var, mse, self.n_ens)
         for lead_time in self.spectra:
-            self.spectra[lead_time] /= total_ic_count  # shape: [2, n_channels, lmax]
+            self.spectra[lead_time] /= total_ic_count
 
         if self.world_rank == 0:
             channels = [
                 channel.decode("utf-8") if isinstance(channel, bytes) else channel
                 for channel in self.metadata["channels"]
             ]
-            spectra = torch.stack(
-                [self.spectra[t] for t in self.spectra_times_in_hours], dim=0
-            )
-            np.savez(
-                os.path.join(self.exp_dir, "inference_metrics.npz"),
-                rmse=self.rmse.detach().cpu().numpy(),
+            saved = dict(
                 channels=np.asarray(channels),
                 lead_times_hours=np.asarray(self.lead_times),
-                spectra=spectra.detach().cpu().numpy(),
-                spectra_times_hours=np.asarray(self.spectra_times_in_hours),
-                spherical_degree=np.arange(self.sht.lmax),
-                spectrum_sources=np.asarray(["prediction", "target"]),
                 total_ic_count=total_ic_count,
                 unstable_ic_count=total_unstable,
             )
+            spectra = torch.stack(
+                [self.spectra[t] for t in self.spectra_times_in_hours], dim=0
+            )
+            saved.update(
+                spectra=spectra.detach().cpu().numpy(),
+                spectra_times_hours=np.asarray(self.spectra_times_in_hours),
+                spherical_degree=np.arange(self.sht.lmax),
+                spectrum_sources=np.asarray(self.spectrum_sources),
+            )
+            saved.update({k: v.detach().cpu().numpy() for k, v in self.results.items()})
+            np.savez(os.path.join(self.exp_dir, "inference_metrics.npz"), **saved)
 
-        # redo just the logging after averaging
         for i, lead_time in enumerate(self.lead_times):
             logs = {}
-            for ch_idx, channel in enumerate(self.log_channels):
+            for channel in self.log_channels:
                 if channel not in self.metadata["channels"]:
                     continue
                 channel_idx = self.metadata["channels"].index(channel)
-                # rmse
-                logs[f"rmse_{channel}"] = self.rmse[channel_idx, i].item()
+                for name, values in self.results.items():
+                    logs[f"{name}_{channel}"] = values[channel_idx, i].item()
 
             if self.log_to_wandb:
                 wandb.log(logs, step=int(lead_time), commit=True)
 
         if self.log_to_wandb:
-            # save RMSE to numpy files for each logged channel
-            for ch_idx, channel in enumerate(self.log_channels):
-                if channel not in self.metadata["channels"]:
+            for name in ("rmse", "rmse_member"):
+                if name not in self.results:
                     continue
-                channel_idx = self.metadata["channels"].index(channel)
-                rmse_values = self.rmse[channel_idx].detach().cpu().numpy()
-                np.save(os.path.join(self.exp_dir, f"rmse_{channel}.npy"), rmse_values)
-
-            # separate custom charts for spectra
-            for lead_time in self.spectra_times_in_hours:
-                for ch_idx, channel in enumerate(self.log_channels):
+                values = self.results[name]
+                for channel in self.log_channels:
                     if channel not in self.metadata["channels"]:
                         continue
                     channel_idx = self.metadata["channels"].index(channel)
-                    y_pred = (
-                        self.spectra[lead_time][0, channel_idx].detach().cpu().numpy()
+                    np.save(
+                        os.path.join(self.exp_dir, f"{name}_{channel}.npy"),
+                        values[channel_idx].detach().cpu().numpy(),
                     )
-                    y_true = (
-                        self.spectra[lead_time][1, channel_idx].detach().cpu().numpy()
+
+            for lead_time in self.spectra_times_in_hours:
+                for channel in self.log_channels:
+                    if channel not in self.metadata["channels"]:
+                        continue
+                    channel_idx = self.metadata["channels"].index(channel)
+                    curves = [
+                        self.spectra[lead_time][s, channel_idx].detach().cpu().numpy()
+                        for s in range(len(self.spectrum_sources))
+                    ]
+                    np.save(
+                        os.path.join(self.exp_dir, f"spectra_{channel}_{lead_time}h.npy"),
+                        np.stack(curves, axis=0),
                     )
-                    # Degree zero cannot be shown on a logarithmic x-axis.
-                    x = np.arange(1, len(y_true))
-
-                    # Save the full spectra, including degree zero.
-                    spectra_data = np.stack([y_pred, y_true], axis=0)
-                    np.save(os.path.join(self.exp_dir, f"spectra_{channel}_{lead_time}h.npy"), spectra_data)
-
+                    x = np.arange(1, len(curves[0]))
                     spectrum_plot = wandb.plot.line_series(
                         xs=np.log10(x),
-                        ys=[np.log10(y_true[1:]), np.log10(y_pred[1:])],
-                        keys=["true", "pred"],
+                        ys=[np.log10(curve[1:]) for curve in curves],
+                        keys=list(self.spectrum_sources),
                         title=f"Spectrum {channel} at {lead_time}h",
                         xname="log10(Wavenumber)",
                     )
-
                     wandb.log({f"spectrum_{channel}_{lead_time}h": spectrum_plot})
 
     def restore_checkpoint(self, checkpoint_path):

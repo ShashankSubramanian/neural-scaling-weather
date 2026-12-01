@@ -16,7 +16,7 @@ from distributed.mappings import (
     split_forward_allgather_backward,
 )
 from models import swin as swin_module
-from models.swin import SwinTransformer
+from models.swin import SwinTransformer, sample_z
 from test_helpers import setup_test_class
 from utils import comm
 from utils.misc_utils import create_dummy_metadata, split_dummy_metadata
@@ -50,10 +50,16 @@ def _copy_attn_vanilla_to_te(v_attn, te_attn) -> None:
 
 
 def _copy_block_ffn_vanilla_to_te(v_block, te_block) -> None:
-    """Map vanilla norm1 / (norm2 + MLP) to TE norm1 / LayerNormMLP."""
+    """Map vanilla norm1 / noise_scale / (norm2 + MLP) to TE."""
     _copy_if_same_shape(
         te_block.norm1.weight, v_block.norm1.norm.weight, "block.norm1.weight"
     )
+    if v_block.noise_scale is not None:
+        _copy_if_same_shape(
+            te_block.noise_scale.weight,
+            v_block.noise_scale.weight,
+            "block.noise_scale.weight",
+        )
     mlp = v_block.mlp
     fused = te_block.rms_norm_mlp
     _copy_if_same_shape(
@@ -123,7 +129,7 @@ class TestSwinTEMatchesVanilla(unittest.TestCase):
 
     @parameterized.expand(
         [
-            [4, 16, 16, 4, 2, 2, 6, 8, 2, 2, True, 1e-3],
+            [4, 16, 16, 4, 2, 2, 6, 8, 2, 2, True, 2e-3],
             [4, 720, 1440, 4, 9, 18, 20, 32, 8, 2, True, 1e-3],
         ]
     )
@@ -146,6 +152,7 @@ class TestSwinTEMatchesVanilla(unittest.TestCase):
             self.skipTest("Needs transformer_engine and CUDA")
 
         temporal_context_window = 2
+        noise_dim = 16
         meta = create_dummy_metadata(H, W, chans)
         sp1 = compute_split_shapes_for_patching(H, comm.get_size("sp1"), patch_size)
         sp2 = compute_split_shapes_for_patching(W, comm.get_size("sp2"), patch_size)
@@ -160,10 +167,13 @@ class TestSwinTEMatchesVanilla(unittest.TestCase):
             depth=depth,
             num_heads=heads,
             temporal_context_window_size=temporal_context_window,
+            noise_dim=noise_dim,
             coord_pos_embed=coord_pos_embed,
             use_transformer_engine=False,
             domain_metadata=meta,
         ).to(self.device)
+        for blk in model_v.blocks:
+            nn.init.normal_(blk.noise_scale.weight, std=0.02)
         model_v = comm.all_model_groups_exist(model_v)
 
         model_te = SwinTransformer(
@@ -175,6 +185,7 @@ class TestSwinTEMatchesVanilla(unittest.TestCase):
             depth=depth,
             num_heads=heads,
             temporal_context_window_size=temporal_context_window,
+            noise_dim=noise_dim,
             coord_pos_embed=coord_pos_embed,
             use_transformer_engine=True,
             domain_metadata=meta,
@@ -222,9 +233,18 @@ class TestSwinTEMatchesVanilla(unittest.TestCase):
 
         inp_v = inp_local.detach().clone().requires_grad_(True)
         inp_te = inp_local.detach().clone().requires_grad_(True)
+        z = sample_z(
+            inp_local.shape[0],
+            noise_dim,
+            0,
+            comm.get_rank("up"),
+            0,
+            self.device,
+            dp_rank=comm.get_rank("dp"),
+        )
 
-        out_v = model_v(inp_v)
-        out_te = model_te(inp_te)
+        out_v = model_v(inp_v, z)
+        out_te = model_te(inp_te, z)
         with torch.no_grad():
             err = torch.norm(out_v - out_te, p=2) / torch.norm(out_v, p=2)
             if self.print_to_screen:

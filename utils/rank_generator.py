@@ -121,15 +121,16 @@ class RankGenerator(object):
     """A class for generating rank groups for different modes of parallelism."""
 
     def __init__(
-        self, tp: int, dp: int, pp: int, sp1: int, sp2: int, order: str, rank_offset: int = 0
+        self, tp: int, dp: int, pp: int, sp1: int, sp2: int, order: str, up: int = 1, rank_offset: int = 0
     ) -> None:
         self.tp = tp
         self.dp = dp
         self.pp = pp
         self.sp1 = sp1
         self.sp2 = sp2
+        self.up = up
         self.rank_offset = rank_offset
-        self.world_size = tp * dp * pp * sp1 * sp2
+        self.world_size = tp * dp * pp * sp1 * sp2 * up
 
         self.name_to_size = {
             "tp": self.tp,
@@ -137,6 +138,7 @@ class RankGenerator(object):
             "dp": self.dp,
             "sp1": self.sp1,
             "sp2": self.sp2,
+            "up": self.up,
         }
         self.order = order
         order = order.lower()

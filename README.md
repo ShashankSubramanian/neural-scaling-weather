@@ -157,7 +157,7 @@ python inference.py run_name=scaling run_tag=p4-e1024-d16-lr5em4 \
     inference.checkpoint_hyperparams=/registry/scaling/p4-e1024-d16-lr5em4/hyperparameters.yaml \
 ```
 
-To run benchmarks you add: `inference.run_benchmark=graphcast` or `inference.run_benchmark=hres` for GraphCast and HRES respectively. This will just pull the benchmark predictions from GCS and compute the metrics. Note that, due to GCS, this can take a few minutes per initial condition for the benchmark runs whereas the Swin models should be done in a minute or so per initial condition (40G A100).
+To run benchmarks you add `inference.run_benchmark=graphcast` or `inference.run_benchmark=hres`. Those are scored with latitude-weighted RMSE and the spherical power spectrum. Ensemble benchmarks are `inference.run_benchmark=ifs_ens` and `inference.run_benchmark=fgn`, scored with fair CRPS, the spread-skill ratio, RMSE of the ensemble mean, RMSE of the first member, and power spectra of the mean and the first member. With `inference.ensemble_size` left null, those use the WeatherBench defaults (50 for IFS ENS, 64 for FGN). An ensemble checkpoint is scored the same way; its members run as one batch, or in chunks of `inference.member_chunk` if memory is tight. RMSE is the mean of per-IC RMSEs (as in older runs); the spread-skill ratio follows WeatherBench 2, sqrt(((E + 1) / E) * mean variance / mean MSE of the ensemble mean). This pulls the benchmark predictions from GCS. Due to GCS, a benchmark initial condition can take a few minutes, whereas a Swin initial condition is about a minute on a 40G A100.
 
 ---
 
@@ -284,13 +284,25 @@ Arguments:
 - `tp`: Tensor parallel size
 - `sp1`, `sp2`: Spatial parallel sizes
 - `dp`: Data parallel size
+- `up`: Ensemble-member parallel size (default 1)
 - `nodes`: Number of nodes
 
-Pass a test name or path to run a specific test, e.g. `bash tests/run_tests.sh test=test_all tp=2 sp1=2 sp2=2 dp=2 nodes=4`. 
+Pass a test name or path to run a specific test. The deterministic model test runs with `up=1` (it skips when `up > 1`):
+
+```bash
+bash tests/run_tests.sh test=test_distributed tp=2 sp1=2 sp2=2 dp=2 up=1 nodes=4
+```
+
+The ensemble CRPS test runs with `up > 1` (the ensemble size equals `up`):
+
+```bash
+bash tests/run_tests.sh test=test_ensemble tp=2 sp1=2 sp2=2 dp=1 up=2 nodes=4
+```
 
 | File | Description |
 |------|-------------|
-| `test_all.py` | (Default) End-to-end distributed model forward/backward correctness |
+| `test_distributed.py` | (Default) End-to-end distributed model forward/backward correctness (run with `up=1`) |
+| `test_ensemble.py` | Noise-conditioned ensemble model: `sample_z`, noise init, and distributed fair CRPS over `up` (run with `up>1`) |
 | `test_windows.py` | Window partition/reverse operations |
 | `test_distributed_roll.py` | Distributed cyclic shift for shifted window attention |
 | `test_compute_split_shapes.py` | Shape computation for spatial parallelism |
