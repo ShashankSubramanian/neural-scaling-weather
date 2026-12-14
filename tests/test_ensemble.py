@@ -3,7 +3,7 @@ import torch.distributed as dist
 import unittest
 from utils import comm
 
-from utils.losses import CRPSLoss
+from utils.losses import EnergyScoreLoss
 
 from models.swin import SwinTransformer, sample_z
 from parameterized import parameterized
@@ -26,7 +26,7 @@ from utils.misc_utils import (
 
 class TestEnsemble(DistributedTestBase):
     """Tests for the noise-conditioned ensemble model and the ``up`` (ensemble-member)
-    parallel axis. Run with ``up > 1`` to exercise the distributed CRPS test."""
+    parallel axis. Run with ``up > 1`` to exercise the distributed Energy Score test."""
 
     test_prefix = "test_ensemble"
 
@@ -112,7 +112,7 @@ class TestEnsemble(DistributedTestBase):
             [4, 720, 1440, 4, 9, 18, 20, 32, 8, 2, True, 1e-4],
         ]
     )
-    def test_distributed_crps_up(
+    def test_distributed_energy_score_up(
         self,
         batch,
         H,
@@ -127,14 +127,14 @@ class TestEnsemble(DistributedTestBase):
         coord_pos_embed,
         tolerance,
     ):
-        """A noise-conditioned model trained with fair CRPS, with ensemble members
+        """A noise-conditioned model trained with fair Energy Score, with ensemble members
         split over ``up`` (plus dp/tp/sp1/sp2), matches a single-GPU reference that
         runs the whole ensemble: outputs, input gradients and weight gradients.
         Skipped when up == 1. The 16x16 cases need sp1, sp2 <= 2."""
         noise_dim = 32
         temporal_context_window = 1
         if comm.get_size("up") <= 1:
-            self.skipTest("crps up test requires up > 1")
+            self.skipTest("energy score up test requires up > 1")
         ensemble = comm.get_size("up")
         e_local = ensemble // comm.get_size("up")
 
@@ -179,7 +179,7 @@ class TestEnsemble(DistributedTestBase):
             # forward pass: output is (batch, ensemble, T, C, H, W)
             out = model(inp_ens, z_ens)
             out = out.reshape(batch, ensemble, *out.shape[1:])
-            loss_func = CRPSLoss(
+            loss_func = EnergyScoreLoss(
                 area_weighting=True, weights=metadata["area_weights"]
             ).to(self.device)
             loss = loss_func(out, target)
@@ -275,7 +275,7 @@ class TestEnsemble(DistributedTestBase):
             out_local, dim=1, comm_name="up", shapes=None
         )
 
-        loss_func = CRPSLoss(
+        loss_func = EnergyScoreLoss(
             area_weighting=True, weights=metadata["area_weights"]
         ).to(self.device)
         loss = loss_func(out_local, target_local)
@@ -304,7 +304,7 @@ class TestEnsemble(DistributedTestBase):
                 / torch.norm(out, p=2, dim=(1, 2, 3, 4, 5))
             )
             if self.print_to_screen:
-                print(f"final relative error of output in crps model: {err.item()}")
+                print(f"final relative error of output in energy score model: {err.item()}")
         self.assertTrue(err.item() <= tolerance)
 
         #############################################################
@@ -331,7 +331,7 @@ class TestEnsemble(DistributedTestBase):
             )
             if self.print_to_screen:
                 print(
-                    f"final relative error of input gradients in crps model: {err.item()}"
+                    f"final relative error of input gradients in energy score model: {err.item()}"
                 )
 
         self.assertTrue(err.item() <= tolerance)
@@ -344,7 +344,7 @@ class TestEnsemble(DistributedTestBase):
         grad_diff = non_dist_grads - dist_grads_full
         err = grad_diff.norm().item() / non_dist_grads.norm().item()
         if self.print_to_screen:
-            print(f"final relative error of weight gradients in crps model: {err}")
+            print(f"final relative error of weight gradients in energy score model: {err}")
 
         self.assertTrue(err <= tolerance)
 

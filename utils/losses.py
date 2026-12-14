@@ -71,6 +71,10 @@ def get_loss(cfg, metadata):
         return CRPSLoss.instantiate_from_cfg(
             cfg, channels=metadata["channels"], weights=metadata["area_weights"]
         )
+    elif cfg.loss.loss_func == "energy_score":
+        return EnergyScoreLoss.instantiate_from_cfg(
+            cfg, channels=metadata["channels"], weights=metadata["area_weights"]
+        )
     else:
         raise NotImplementedError("Loss %s is not implemented" % cfg.loss.loss_func)
 
@@ -190,6 +194,76 @@ class CRPSLoss(WeightedLoss):
 
     def forward(self, pred, target):
         return self._reduce(fair_crps(pred, target, dim=1))
+
+
+def _safe_sqrt(x, eps=1e-12):
+    """Exact sqrt(0) == 0 in forward and finite zero gradient at x == 0 in backward."""
+    return torch.where(x > 0, torch.sqrt(x.clamp_min(eps)), torch.zeros_like(x))
+
+
+def fair_energy_score(pred, target, weights=None, dim=1, eps=1e-12):
+    """Per-channel spatial fair Energy Score over the member dim of pred.
+
+    Uses the area-weighted spatial RMS norm over the last two dims (H, W) so the
+    loss is resolution-independent and on the same scale as RMSE / CRPS.
+    Computes pairwise spread via a mean-centered Gram matrix (O(E * H * W) memory).
+    pred: (..., E, ..., H, W) with member axis `dim`; target has no member dim.
+    """
+    e = pred.shape[dim]
+    if e < 2:
+        raise ValueError("Energy score requires at least 2 members")
+
+    # float32 with autocast off: bmm would otherwise downcast to bf16, and
+    # skill - spread cancellation needs float32 precision
+    with torch.amp.autocast(pred.device.type, enabled=False):
+        pred, target = pred.float(), target.float()
+        pred_e = pred.movedim(dim, -3)  # (*lead, E, H, W)
+        lead_shape = target.shape[:-2]
+        n_loc = pred.shape[-2] * pred.shape[-1]
+
+        diff = pred_e - target.unsqueeze(-3)
+        centered = pred_e - pred_e.mean(dim=-3, keepdim=True)
+        if weights is not None:
+            weights = weights.to(device=pred.device, dtype=torch.float32).clamp_min(0.0)
+            skill_sq = (diff * diff * weights).sum(dim=(-1, -2))
+            centered = centered * torch.sqrt(weights)
+        else:
+            skill_sq = (diff * diff).sum(dim=(-1, -2))
+
+        a = centered.reshape(-1, e, n_loc)
+        gram = torch.bmm(a, a.transpose(1, 2))  # (N, E, E)
+
+        # Single sp1-sp2 allreduce for skill sums and Gram matrix
+        n_lead = a.shape[0]
+        packed = torch.cat([skill_sq.reshape(n_lead, e), gram.reshape(n_lead, e * e)], dim=-1)
+        packed = allreduce_forward_identity_backward(packed, comm_name="sp1-sp2")
+        skill_sq = packed[:, :e]
+        gram = packed[:, e:].reshape(n_lead, e, e)
+
+        num_pixels = torch.tensor(n_loc, dtype=torch.float32, device=pred.device)
+        num_pixels = allreduce_forward_identity_backward(num_pixels, comm_name="sp1-sp2")
+
+        diag = gram.diagonal(dim1=-2, dim2=-1)
+        tri_i, tri_j = torch.triu_indices(e, e, offset=1, device=pred.device)
+        spread_sq = diag[:, tri_i] + diag[:, tri_j] - 2.0 * gram[:, tri_i, tri_j]
+
+        skill = _safe_sqrt(skill_sq / num_pixels, eps=eps).mean(dim=-1)
+        spread = _safe_sqrt(spread_sq / num_pixels, eps=eps).sum(dim=-1) / (e * (e - 1))
+        return (skill - spread).reshape(lead_shape)
+
+
+class EnergyScoreLoss(WeightedLoss):
+    """Per-channel spatial fair Energy Score loss.
+
+    pred: (B, E, T, C, H, W), target: (B, T, C, H, W).
+    """
+
+    def forward(self, pred, target):
+        weights = self.weights if self.area_weighting else None
+        es = fair_energy_score(pred, target, weights=weights, dim=1)
+        if self.ch_weighting:
+            es = es * self.channel_weights.view(-1)
+        return es.mean()
 
 
 class AMSELoss(nn.Module):

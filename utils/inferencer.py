@@ -449,15 +449,29 @@ class Inferencer:
                 f"pynvml mem: {all_mem_gb} GB, torch allocated: {max_mem_gb} GB, torch reserved: {max_reserved_gb} GB"
             )
 
-    def _predict(self, window):
+    def _predict(self, window, out=None):
         """One model step for every member. window: (E, T, C, H, W), normalized.
 
         Members run as a batch, in chunks of inference.member_chunk (null: all at once).
+        If ``out`` is given, chunk outputs are written into it in-place to avoid
+        double-allocating all E members in RAM.
         """
         chunk = getattr(self.cfg.inference, "member_chunk", None) or window.shape[0]
+        if out is not None:
+            offset = 0
+            for x in window.split(chunk):
+                y = self.model(
+                    self.preprocessor(x.to(self.device), device=self.device, mode="inference")
+                )
+                n = y.shape[0]
+                out[offset : offset + n].copy_(y, non_blocking=False)
+                offset += n
+            return out
         return torch.cat(
             [
-                self.model(self.preprocessor(x, device=self.device, mode="inference"))
+                self.model(
+                    self.preprocessor(x.to(self.device), device=self.device, mode="inference")
+                )
                 for x in window.split(chunk)
             ]
         )
@@ -513,7 +527,16 @@ class Inferencer:
                     torch.cuda.empty_cache()
 
                 # all members start from the same input window: (E, T, C, H, W)
-                window = None if self.run_benchmark else input_window.repeat(self.n_ens, 1, 1, 1, 1)
+                # keep ensemble state on CPU and reuse one output buffer to bound RAM
+                win_src = input_window.cpu() if self.ensemble else input_window
+                window = None if self.run_benchmark else win_src.repeat(self.n_ens, 1, 1, 1, 1)
+                gen_buf = (
+                    torch.empty((self.n_ens, 1, *window.shape[2:]), dtype=torch.float32)
+                    if self.ensemble and not self.run_benchmark
+                    else None
+                )
+                std = self.std.cpu() if self.ensemble else self.std
+                mean = self.mean.cpu() if self.ensemble else self.mean
                 for i, lead_time in enumerate(self.lead_times):
                     target_ts = [ic + np.timedelta64(lead_time, "h")]
                     target = self.test_dataset.get_samples(target_ts).to(self.device)
@@ -525,8 +548,11 @@ class Inferencer:
                     elif self.run_benchmark:
                         members = self.benchmark_pred[i : i + 1]
                     else:
-                        gen = self._predict(window)  # (E, 1, C, H, W), normalized
-                        members = gen[:, 0] * self.std + self.mean
+                        gen = self._predict(window, out=gen_buf)  # (E, 1, C, H, W), normalized
+                        if window.shape[1] > 1:
+                            window = torch.roll(window, shifts=-1, dims=1)
+                        window[:, -1].copy_(gen[:, 0])
+                        members = gen[:, 0].mul_(std).add_(mean)
                     self._score(members, target, i)
 
                     if self.log_to_screen:
@@ -558,10 +584,6 @@ class Inferencer:
                             )
                             plt.savefig(os.path.join(self.exp_dir, f"vis_{ic}_{lead_time}h.png"))
                             plt.close(fig)
-
-                    if window is not None:
-                        window = torch.roll(window, shifts=-1, dims=1)
-                        window[:, -1].copy_(gen[:, 0])
 
                 inference_time = time.time() - inference_time
                 if self.log_to_screen:

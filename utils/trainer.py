@@ -281,11 +281,12 @@ class Trainer:
                 f"up ({up}) must divide ensemble_size ({self.ensemble_size})"
             )
         self.e_local = self.ensemble_size // up
+        ensemble_losses = {"crps", "energy_score"}
         loss_name = self.cfg.loss.loss_func
-        if loss_name != "crps" and (self.ensemble_size != 1 or up != 1):
+        if loss_name not in ensemble_losses and (self.ensemble_size != 1 or up != 1):
             raise ValueError(f"loss {loss_name} requires ensemble_size 1 and up 1")
-        if loss_name == "crps" and self.ensemble_size < 2:
-            raise ValueError("CRPS requires ensemble_size >= 2")
+        if loss_name in ensemble_losses and self.ensemble_size < 2:
+            raise ValueError(f"{loss_name} requires ensemble_size >= 2")
         self.loss_func = get_loss(self.cfg, self.metadata).to(self.device)
         # init metrics for tracking
         self.weighted_rmse = get_metric(
@@ -868,12 +869,19 @@ class Trainer:
         model = getattr(self.model, "module", self.model)
         load_model_state(model, checkpoint["model_state"])
 
+        n_mbs = checkpoint.get("n_mbs")
+        if n_mbs is None:
+            n_mbs = checkpoint["iters"] * self.gradient_accum_steps
+        n_mbs_in_epoch = checkpoint.get("n_mbs_in_epoch")
+        if n_mbs_in_epoch is None:
+            n_mbs_in_epoch = checkpoint.get("iters_in_epoch", 0) * self.gradient_accum_steps
+
         if restore_optimizer:
             # restore the optimizer and lr scheduler state dicts
             # for finetuning, this is skipped, only model init
             self.iters = checkpoint["iters"]
-            self.n_mbs = checkpoint["n_mbs"]
-            self.n_mbs_in_epoch = checkpoint["n_mbs_in_epoch"]
+            self.n_mbs = n_mbs
+            self.n_mbs_in_epoch = n_mbs_in_epoch
             self.start_epoch = checkpoint["epoch"]
             load_optimizer_state(
                 self.optimizer,
@@ -881,9 +889,10 @@ class Trainer:
                 model,
                 checkpoint["model_state"],
             )
-            self.gscaler.load_state_dict(checkpoint["grad_scaler_state_dict"])
-            self.best_loss = checkpoint["best_loss"]
-            self.best_iter = checkpoint["best_iter"]
+            if "grad_scaler_state_dict" in checkpoint:
+                self.gscaler.load_state_dict(checkpoint["grad_scaler_state_dict"])
+            self.best_loss = checkpoint.get("best_loss", np.inf)
+            self.best_iter = checkpoint.get("best_iter", 0)
 
         if restore_scheduler:
             if self.scheduler is not None:
@@ -891,8 +900,8 @@ class Trainer:
 
         if restore_dataset:
             self.iters = checkpoint["iters"]
-            self.n_mbs = checkpoint["n_mbs"]
-            self.n_mbs_in_epoch = checkpoint["n_mbs_in_epoch"]
+            self.n_mbs = n_mbs
+            self.n_mbs_in_epoch = n_mbs_in_epoch
             self.start_epoch = checkpoint["epoch"]
             dataset_ckpt = {
                 "n_mbs_in_epoch": self.n_mbs_in_epoch,

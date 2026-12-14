@@ -1,4 +1,5 @@
 tests/figs/
+/scripts/figs/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

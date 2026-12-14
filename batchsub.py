@@ -44,12 +44,14 @@ def get_window_size(
 # Configuration
 ##########################################################################################
 mode = "train" # or "inference"
-benchmark = None # "graphcast", "hres", or None
+benchmark = None # "graphcast", "hres", "ifs_ens", "fgn", or None
 include_cooldown = False
+loss = "mse" # "mse", "mse_weighted", "amse", "crps", "energy_score"
+is_ensemble = loss in ("crps", "energy_score")
 run_name = "pe-scaling-adamw-clip1-qknorm"
-run_tag = "p4-e1024-d16-lr5em4-cool46071-base"
+run_tag = "p4-e1024-d16-lr5em4"
 scheduler_selector = ("-C", "gpu&hbm40g")
-nodes = 32 if mode == "inference" else 8
+nodes = 32 if mode == "inference" else 16
 batch_size = 16
 rollout_steps = 1
 head_dim = 64  # let's fix
@@ -60,6 +62,9 @@ patch_size = 4
 lr = 5e-4
 sp1 = 1
 sp2 = 2
+up = 2 if is_ensemble else 1
+ensemble_size = 2 if is_ensemble else 1
+noise_dim = 32 if is_ensemble else 0
 # get an appropriate window size based on some base sizes
 # as patch size reduces, window size increases to keep the physical area roughly the same
 window_size = get_window_size(
@@ -67,14 +72,16 @@ window_size = get_window_size(
 )
 # cooldown parameters
 if include_cooldown:
-    cooldown_to_iter = 50000
-    cooldown_from_iter = 42000
+    cooldown_to_iter = 46071
+    cooldown_from_iter = 43768
     cooldown_fraction = 0.05
     cooldown_branch_from = (
-        f"/registry/{run_name}/{run_tag}/checkpoints/ckpt_iter{cooldown_from_iter}.tar"
+        f"/registry/{run_name}/scaling-checkpoints/{run_tag}-cool{cooldown_to_iter}-base/checkpoints/ckpt_base_iter{cooldown_from_iter}.tar"
     )
     # change the run_tag
-    run_tag += f"-cool{cooldown_to_iter}"
+    loss_suffix = {"crps": "-crps", "energy_score": "-es", "amse": "-amse"}.get(loss, "")
+    ar_suffix = f"-ar{rollout_steps}" if rollout_steps > 1 else ""
+    run_tag += f"-cool{cooldown_to_iter}{loss_suffix}{ar_suffix}"
 ##########################################################################################
 
 
@@ -85,13 +92,17 @@ train_params = {
     "optimizer.lr": lr,
     "parallelism.sp2": sp2,
     "parallelism.sp1": sp1,
+    "parallelism.up": up,
+    "train.ensemble_size": ensemble_size,
     "train.num_rollout_steps": rollout_steps,
     "model.patch_size": patch_size,
     "model.embed_dim": embed_dim,
     "model.depth": depth,
     "model.num_heads": num_heads,
+    "model.noise_dim": noise_dim,
     "model.window_size": f"[{window_size[0]},{window_size[1]}]",
     "optimizer": "adamw",
+    "loss": loss,
     "train.clip_grad_norm": 1.0,
     "optimizer.max_iterations": 200000,
     "parallelism.micro_batch_size": 1,
@@ -110,23 +121,37 @@ if include_cooldown:
 inference_params = {
     "parallelism.sp2": 1,
     "parallelism.sp1": 1,
+    "parallelism.up": 1,
+    "parallelism.timeout_minutes": 120,
 }
 if benchmark is not None:
     inference_params["inference.run_benchmark"] = benchmark
-    inference_params["parallelism.timeout_minutes"] = 120
+    if benchmark in ("fgn", "ifs_ens"):
+        # 2022.h5 is the last ERA5 test file; Dec 21 + 240h = Dec 31
+        inference_params["inference.start_date"] = "2022-01-01T00"
+        inference_params["inference.end_date"] = "2022-12-21T12"
 if benchmark is None:
     inference_params.update(
         {
             "inference.checkpoint": f"/registry/{run_name}/{run_tag}/checkpoints/ckpt_best.tar",
             "inference.checkpoint_hyperparams": f"/registry/{run_name}/{run_tag}/hyperparameters.yaml",
-            "inference.checkpoint_version": "legacy",
+            "inference.checkpoint_version": "null" if is_ensemble else "legacy",
         }
     )
+    if is_ensemble:
+        inference_params.update(
+            {
+                "inference.ensemble_size": 50,
+                "inference.member_chunk": 4,
+                "inference.start_date": "2022-01-01T00",
+                "inference.end_date": "2022-12-21T12",
+            }
+        )
 
 if mode == "inference":
     if benchmark is not None:
         run_name = benchmark
-        run_tag = "year2020"
+        run_tag = "year2022" if benchmark in ("fgn", "ifs_ens") else "year2020"
     else:
         run_name = "swin"
 

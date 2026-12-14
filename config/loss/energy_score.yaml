@@ -1,0 +1,6 @@
+# Per-channel spatial fair Energy Score.
+# Area-weighted L2 norm over (H, W) matches the spherical L2 / Parseval norm.
+loss_func: energy_score
+sfc_weights: false
+pressure_weights: false
+area_weights: true
