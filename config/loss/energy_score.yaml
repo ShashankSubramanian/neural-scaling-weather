@@ -3,4 +3,4 @@
 loss_func: energy_score
 sfc_weights: false
 pressure_weights: false
-area_weights: true
+area_weights: false
