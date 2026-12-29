@@ -81,7 +81,9 @@ if include_cooldown:
     # change the run_tag
     loss_suffix = {"crps": "-crps", "energy_score": "-es", "amse": "-amse"}.get(loss, "")
     ar_suffix = f"-ar{rollout_steps}" if rollout_steps > 1 else ""
-    run_tag += f"-cool{cooldown_to_iter}{loss_suffix}{ar_suffix}"
+    noise_suffix = f"-noise{noise_dim}" if is_ensemble and noise_dim != 32 else ""
+    ens_suffix = f"-ens{ensemble_size}" if is_ensemble and ensemble_size != 2 else ""
+    run_tag += f"-cool{cooldown_to_iter}{loss_suffix}{ar_suffix}{noise_suffix}{ens_suffix}"
 ##########################################################################################
 
 

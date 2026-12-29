@@ -83,6 +83,8 @@ config/
 ├── loss/
 │   ├── mse.yaml           # standard MSE loss
 │   ├── amse.yaml          # adjusted MSE (using SHTs etc.)
+│   ├── crps.yaml          # fair CRPS ensemble loss
+│   └── energy_score.yaml  # per-channel spatial fair Energy Score ensemble loss
 ├── parallelism/
 │   └── hybrid.yaml        # model parallel settings
 ├── train/
@@ -177,6 +179,7 @@ num_heads: 16         # number of attention heads
 dropout: 0.
 mlp_ratio: 4          # MLP expansion ratio
 coord_pos_embed: true # use coordinate-based positional embedding
+noise_dim: 0          # > 0 enables noise-conditioned FiLM scaling for ensemble training
 ```
 
 ### Key Features
@@ -192,7 +195,7 @@ coord_pos_embed: true # use coordinate-based positional embedding
 
 We use temporal context of 1 everywhere for this dataset. However, this can be increased to longer contexts if needed.
 
-The paper's runs use AdamW (weight decay `1e-4`), gradient clipping at 1, and float16 mixed precision (`train.amp_dtype=fp16`). The main schedule is `fixed_warmup`: 500 warmup steps, then a constant learning rate (`5e-4` for models larger than about 100M parameters; smaller models use a higher peak). Cooldowns branch with `optimizer.scheduler=cooldown`, `cooldown_fraction=0.05`, and a `1 - sqrt` decay over that fraction of `cooldown_to_iter`. During a cooldown the objective can switch to multi-step rollout or AMSE.
+The paper's runs use AdamW (weight decay `1e-4`), gradient clipping at 1, and float16 mixed precision (`train.amp_dtype=fp16`). The main schedule is `fixed_warmup`: 500 warmup steps, then a constant learning rate (`5e-4` for models larger than about 100M parameters; smaller models use a higher peak). Cooldowns branch with `optimizer.scheduler=cooldown`, `cooldown_fraction=0.05`, and a `1 - sqrt` decay over that fraction of `cooldown_to_iter`. During a cooldown the objective can switch to multi-step rollout, AMSE, fair CRPS (`loss=crps`), or spatial fair Energy Score (`loss=energy_score`).
 
 ### Input/Output
 
@@ -210,13 +213,14 @@ tp: 1                          # tensor parallelism (splits heads)
 sp1: 1                         # spatial parallelism dim 1 (latitude)
 sp2: 2                         # spatial parallelism dim 2 (longitude)
 pp: 1                          # pipeline parallelism (not implemented)
-order: 'sp1-sp2-tp-pp-dp'      # GPU group order for performance
+up: 1                          # ensemble-member parallelism
+order: 'sp1-sp2-tp-pp-up-dp'   # GPU group order for performance
 backend: 'nccl'
 micro_batch_size: 1            # per-GPU batch size (grad accum auto-computed)
 use_transformer_engine: true   # use NVIDIA Transformer Engine
 ```
 
-**Data Parallel (DP)**: Automatically computed as `world_size / (tp * sp1 * sp2)`
+**Data Parallel (DP)**: Automatically computed as `world_size / (tp * sp1 * sp2 * up)`
 
 ### Gradient Accumulation
 
@@ -302,7 +306,7 @@ bash tests/run_tests.sh test=test_ensemble tp=2 sp1=2 sp2=2 dp=1 up=2 nodes=4
 | File | Description |
 |------|-------------|
 | `test_distributed.py` | (Default) End-to-end distributed model forward/backward correctness (run with `up=1`) |
-| `test_ensemble.py` | Noise-conditioned ensemble model: `sample_z`, noise init, and distributed fair CRPS over `up` (run with `up>1`) |
+| `test_ensemble.py` | Noise-conditioned ensemble model: `sample_z`, noise init, and distributed fair CRPS / Energy Score over `up` (run with `up>1`) |
 | `test_windows.py` | Window partition/reverse operations |
 | `test_distributed_roll.py` | Distributed cyclic shift for shifted window attention |
 | `test_compute_split_shapes.py` | Shape computation for spatial parallelism |

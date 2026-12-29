@@ -1,5 +1,5 @@
 #!/bin/bash -l
-#SBATCH --time=00:30:00
+#SBATCH --time=06:00:00
 #SBATCH -C gpu
 #SBATCH --account=m4790
 #SBATCH -q premium
