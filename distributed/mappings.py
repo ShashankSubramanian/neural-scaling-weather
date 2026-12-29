@@ -231,16 +231,12 @@ def init_ddp_model_and_reduction_hooks(
         device_ids = None
         output_device = None
 
-    if comm.get_size("tp-sp1-sp2") == 1:
-        # no model parallel, just use DDP with
-        # the full world size
-        need_hooks = False
-        ddp_group = comm.get_group("dp") # this is world size here
-    else:
-        all_sp_reduce = True
-        # if every param comm_metadata reduce group is sp1-sp2
-        # then all wts need to be reduced in sp1-sp2
-        # just do dp-sp1-sp2 reduces: careful about the scaling though
+    all_sp_up_reduce = False
+    mp = comm.get_size("tp-sp1-sp2") > 1
+    if mp:
+        all_sp_up_reduce = True
+        # every replicated weight reduces on sp1-sp2, so one SUM over dp-up-sp1-sp2
+        # then divide by dp only. up adds member grads. a spatially sharded weight opts out.
         for p in model.parameters():
             reduce_list = p.comm_metadata["reduce"]
             if not reduce_list or any(group != "sp1-sp2" for group in reduce_list):
@@ -252,13 +248,14 @@ def init_ddp_model_and_reduction_hooks(
                     # effectively only sp1-sp2
                     # WAR: for qk norm which needs a tp-sp1-sp2 reduce, ignore it if tp is 1
                     continue
-                all_sp_reduce = False
+                all_sp_up_reduce = False
                 break
-        ddp_group = comm.get_group("dp")
-        need_hooks = True # need a grad hook for additional reduce or scaling
+    # up > 1 with no model parallel still needs a hook: vanilla DDP would average over dp * up
+    need_hooks = mp or comm.get_size("up") > 1
+    ddp_group = comm.get_group("dp-up")
 
     if verbose and comm.get_world_rank() == 0:
-        print(f"DDP model has all spatial parallel reduce: {all_sp_reduce}")
+        print(f"DDP model has all sp-up reduce: {all_sp_up_reduce}")
 
     model = DistributedDataParallel(
         model,
@@ -285,12 +282,12 @@ def init_ddp_model_and_reduction_hooks(
 
         with profile_range("async_allreduce"):
             # do the normal DDP all reduce
-            grp = comm.get_group("dp-sp1-sp2") if all_sp_reduce else comm.get_group("dp")
+            grp = comm.get_group("dp-up-sp1-sp2") if all_sp_up_reduce else comm.get_group("dp-up")
             fut = dist.all_reduce(
                 buff, op=dist.ReduceOp.SUM, group=grp, async_op=True
             ).get_future().then(lambda f: buff.div_(comm.get_size("dp")))
 
-        if not all_sp_reduce:
+        if mp and not all_sp_up_reduce:
             # need some additional allreduce hooks
             params = bucket.parameters()
 
@@ -312,7 +309,7 @@ def init_ddp_model_and_reduction_hooks(
 
             # need more hooks
             for group in comm.get_names():
-                if group == "dp":
+                if group in ("dp", "up", "dp-up", "dp-sp1-sp2", "dp-up-sp1-sp2"):
                     continue
                 grads = []
                 for p in params:

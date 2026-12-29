@@ -67,16 +67,16 @@ class TestDistributedRoll(unittest.TestCase):
                 comm._COMM_GROUPS[gr_name] = group
 
         # create distributed block with sp_shapes based on W only
-        sp1_shapes = compute_split_shapes(H, comm.get_size("sp1"), patch_size=1)
-        sp2_shapes = compute_split_shapes(W, comm.get_size("sp2"), patch_size=1)
+        sp1_shapes = compute_split_shapes(H, comm.get_size("sp1"))
+        sp2_shapes = compute_split_shapes(W, comm.get_size("sp2"))
 
         # split the input tensor
         with torch.no_grad():
             inp_split_2 = split_forward_allgather_backward(
-                inp, dim=w_dim, comm_name="sp2", patch_size=1
+                inp, dim=w_dim, shapes=sp2_shapes, comm_name="sp2"
             )
             inp_local = split_forward_allgather_backward(
-                inp_split_2, dim=h_dim, comm_name="sp1", patch_size=1
+                inp_split_2, dim=h_dim, shapes=sp1_shapes, comm_name="sp1"
             )
         inp_local.requires_grad = True
 
@@ -88,10 +88,10 @@ class TestDistributedRoll(unittest.TestCase):
         # backward pass local
         with torch.no_grad():
             out_grad_sp2 = split_forward_allgather_backward(
-                out_grad, dim=w_dim, comm_name="sp2", patch_size=1
+                out_grad, dim=w_dim, shapes=sp2_shapes, comm_name="sp2"
             )
             out_grad_local = split_forward_allgather_backward(
-                out_grad_sp2, dim=h_dim, comm_name="sp1", patch_size=1
+                out_grad_sp2, dim=h_dim, shapes=sp1_shapes, comm_name="sp1"
             )
 
         out_local.backward(out_grad_local)

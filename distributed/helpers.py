@@ -29,41 +29,30 @@ def init_params_for_shared_weights(model):
 # distributed primitives
 # helper routine to compute uneven splitting in balanced way:
 def compute_split_shapes(size, num_chunks):
-    if num_chunks == 1:
-        return [size]
-    
-    # first, check if we can split using div-up to balance the load:
-    chunk_size = (size + num_chunks - 1) // num_chunks
-    last_chunk_size = max(0, size - chunk_size * (num_chunks - 1))
-    if last_chunk_size == 0:
-        # in this case, the last shard would be empty, split with floor instead:
-        chunk_size = size // num_chunks
-        last_chunk_size = size - chunk_size * (num_chunks - 1)
+    """Split ``size`` into balanced, non-empty chunks ordered by rank."""
+    if num_chunks <= 0:
+        raise ValueError(f"num_chunks must be positive, got {num_chunks}")
+    if size < num_chunks:
+        raise ValueError(
+            f"Cannot split {size} elements into {num_chunks} chunks; "
+            "every chunk must be non-empty"
+        )
 
-    # generate sections list
-    sections = [chunk_size for _ in range(num_chunks - 1)] + [last_chunk_size]
-
-    return sections
+    base, remainder = divmod(size, num_chunks)
+    return [base + 1] * remainder + [base] * (num_chunks - remainder)
 
 
-# need a separate helper for patching to ensure distr and seq setting are consistent
-# for example, 721 split 4 ways would give 181, 181, 181, 178 which is valid, but if
-# you now patched each chunk we would lose pixels in all chunks. instead, it should
-# have been 180, 180, 180, 181 which is valid and consistent with the sequential setting
-# so first divide by patch size, then split, then multiply by patch size
 def compute_split_shapes_for_patching(size, num_chunks, patch_size):
-    result = compute_split_shapes(size // patch_size, num_chunks)
+    """Split ``size`` pixels so every chunk holds whole patches.
 
-    if patch_size == 1:
-        return result
-
-    # result is in patches, bring back to pixels
-    result = [ s * patch_size for s in result ]
-
-    # add the remainder to the last element
-    result[-1] += size % patch_size
-
-    return result
+    Splits in patches, then converts back to pixels; the size % patch_size leftover
+    pixels go to the last chunk, matching the single-GPU patch embedding.
+    For example, 721 pixels with patch 4 over 4 ranks gives 180, 180, 180, 181,
+    whereas a plain pixel split (181, 180, 180, 180) would cut patches.
+    """
+    shapes = [s * patch_size for s in compute_split_shapes(size // patch_size, num_chunks)]
+    shapes[-1] += size % patch_size
+    return shapes
 
 
 def _reduce(input_, comm_name):

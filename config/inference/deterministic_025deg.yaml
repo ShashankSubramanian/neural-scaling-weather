@@ -9,4 +9,6 @@ spectra_times_in_hours: [6, 24, 120, 240]
 checkpoint: '/registry/swin/00/checkpoints/ckpt_best.tar'
 checkpoint_hyperparams: '/registry/swin/00/hyperparameters.yaml'
 checkpoint_version: null # set to "legacy" for hybrid Transformer Engine checkpoints
-run_benchmark: null # "graphcast", "hres"
+run_benchmark: null # "graphcast", "hres", "ifs_ens", "fgn"
+ensemble_size: null # null -> WeatherBench default for benchmarks (ifs_ens=50, fgn=64), else train.ensemble_size
+member_chunk: null # members per forward pass in ensemble inference; null -> all at once

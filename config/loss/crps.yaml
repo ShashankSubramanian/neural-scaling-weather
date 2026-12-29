@@ -1,0 +1,5 @@
+# Fair CRPS. Unweighted: no latitude or channel weights (validation metrics stay latitude-weighted).
+loss_func: crps
+sfc_weights: false
+pressure_weights: false
+area_weights: false

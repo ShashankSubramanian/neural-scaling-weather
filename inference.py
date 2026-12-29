@@ -17,4 +17,6 @@ def run(cfg: DictConfig):
 
 
 if __name__ == "__main__":
+    if int(os.environ.get("SLURM_PROCID", os.environ.get("RANK", "0"))) != 0:
+        sys.argv.append("hydra.output_subdir=null")
     run()

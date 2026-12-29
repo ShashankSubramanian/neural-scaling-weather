@@ -1,7 +1,7 @@
 import unittest
 
 from parameterized import parameterized
-from distributed.helpers import compute_split_shapes
+from distributed.helpers import compute_split_shapes_for_patching
 
 
 class TestComputeSplitShapes(unittest.TestCase):
@@ -9,7 +9,7 @@ class TestComputeSplitShapes(unittest.TestCase):
         [[10, 4, 1], [10, 4, 2], [11, 4, 2], [721, 2, 4], [721, 8, 4], [721, 32, 4]]
     )
     def test_compute_split_shapes(self, size, num_chunks, patch_size):
-        shapes = compute_split_shapes(size, num_chunks, patch_size)
+        shapes = compute_split_shapes_for_patching(size, num_chunks, patch_size)
         print(f"shapes: {shapes}")
         self.assertTrue(
             len(shapes) == num_chunks,

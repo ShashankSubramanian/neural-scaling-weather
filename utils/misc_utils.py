@@ -46,8 +46,8 @@ def build_spherical_area_weights(latitudes):
     returns:
         w: torch.Tensor, shape (nlat,)
     """
-    cos_lat = np.cos(np.deg2rad(latitudes))  # proportional to area of cell
-    cos_lat = cos_lat / cos_lat.mean()
+    cos_lat = np.clip(np.cos(np.deg2rad(latitudes.astype(np.float64))), 0.0, None)  # proportional to area of cell
+    cos_lat = (cos_lat / cos_lat.mean()).astype(latitudes.dtype)
     w = torch.from_numpy(cos_lat)
     return w
 

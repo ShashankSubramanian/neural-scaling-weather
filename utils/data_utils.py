@@ -90,7 +90,7 @@ def get_data_loader(cfg, dataset, mode="train"):
             )
 
     if cfg.data.loader == "pytorch":
-        if comm.get_size("dp") > 1:
+        if comm.get_world_size() > 1:
             sampler = DistributedSampler(
                 dataset,
                 shuffle=(mode == "train"),
